@@ -878,9 +878,35 @@ async function handleApi(request, url, ctx) {
     if (!target || !/^https?:$/.test(target.protocol) || !allowedImages.has(u)) {
       return new Response("Not found", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
     }
-    const hit = imageCache.get(u);
+    const wRaw = parseInt(url.searchParams.get("w") || "", 10);
+    const w = Number.isFinite(wRaw) && wRaw >= 120 && wRaw <= 1600 ? wRaw : 0;
+    const cacheKey = w ? u + "#" + w : u;
+    const hit = imageCache.get(cacheKey);
     if (hit) {
-      return new Response(hit.buf, { headers: { "Content-Type": hit.type, "Cache-Control": "public, max-age=3600" } });
+      return new Response(hit.buf, { headers: { "Content-Type": hit.type, "Cache-Control": "public, max-age=86400" } });
+    }
+    // A smaller WebP copy for phones: much less data, same picture. If the
+    // resize service fails, the full image is sent below instead.
+    if (w) {
+      try {
+        const r = await fetch("https://wsrv.nl/?url=" + encodeURIComponent(u) + "&w=" + w + "&output=webp&q=70&we", {
+          headers: { "User-Agent": BROWSER_UA, Accept: "image/webp,image/*,*/*;q=0.8" },
+          signal: AbortSignal.timeout(7000)
+        });
+        const type = (r.headers.get("content-type") || "").split(";")[0].trim();
+        if (r.ok && type.startsWith("image/")) {
+          const buf = await r.arrayBuffer();
+          if (buf.byteLength > 0 && buf.byteLength <= 4 * 1024 * 1024) {
+            if (imageCacheBytes + buf.byteLength > IMAGE_CACHE_MAX_BYTES || imageCache.size > 300) {
+              imageCache.clear();
+              imageCacheBytes = 0;
+            }
+            imageCache.set(cacheKey, { type, buf });
+            imageCacheBytes += buf.byteLength;
+            return new Response(buf, { headers: { "Content-Type": type, "Cache-Control": "public, max-age=86400" } });
+          }
+        }
+      } catch { /* resize is optional; use the full image below */ }
     }
     try {
       const fetchImage = async (src, referer) => {
@@ -904,11 +930,11 @@ async function handleApi(request, url, ctx) {
       } catch {
         got = await fetchImage("https://i0.wp.com/" + target.host + target.pathname + target.search, "");
       }
-      if (imageCacheBytes + got.buf.byteLength > IMAGE_CACHE_MAX_BYTES || imageCache.size > 200) {
+      if (imageCacheBytes + got.buf.byteLength > IMAGE_CACHE_MAX_BYTES || imageCache.size > 300) {
         imageCache.clear();
         imageCacheBytes = 0;
       }
-      imageCache.set(u, got);
+      imageCache.set(cacheKey, got);
       imageCacheBytes += got.buf.byteLength;
       return new Response(got.buf, { headers: { "Content-Type": got.type, "Cache-Control": "public, max-age=3600" } });
     } catch {

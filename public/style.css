@@ -673,6 +673,21 @@ h1 {
   white-space: nowrap;
 }
 .sheet-share:hover { border-color: var(--accent); }
+.sheet-size { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; }
+.sheet-size-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: #f4f5f9;
+  color: var(--text);
+  font-weight: 700;
+  font-size: 0.74rem;
+  cursor: pointer;
+  line-height: 1;
+}
+.sheet-size-btn:hover { border-color: var(--accent); }
 
 .sheet-title {
   margin: 0 0 12px;
@@ -705,7 +720,7 @@ h1 {
 .sheet p {
   margin: 0 0 14px;
   color: #262433;
-  font-size: 1rem;
+  font-size: calc(1rem * var(--art, 1));
   line-height: 1.66;
   white-space: pre-line;
   overflow-wrap: anywhere;
@@ -809,6 +824,8 @@ h1 {
   left: 50%;
   bottom: calc(84px + env(safe-area-inset-bottom));
   z-index: 60;
+  display: inline-flex;
+  align-items: center;
   padding: 9px 16px;
   border-radius: 999px;
   background: rgba(28, 25, 40, 0.94);
@@ -823,6 +840,19 @@ h1 {
   max-width: calc(100vw - 32px);
   text-align: center;
 }
+.toast.has-action { pointer-events: auto; }
+.undo-btn {
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 0;
+  background: #ffffff;
+  color: #2b2440;
+  font-weight: 750;
+  font-size: 0.8rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.undo-btn:hover { background: #efe8ff; color: #4a2f9c; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
 /* ===== Info sheet ===== */
@@ -959,7 +989,7 @@ h1 {
   .story-title { font-size: clamp(1.35rem, 6.4vw, 1.9rem); }
   .story-snippet { font-size: 0.9rem; -webkit-line-clamp: 2; }
   .sheet-inner { padding-left: 10px; padding-right: 10px; }
-  .sheet p { font-size: 0.96rem; }
+  .sheet p { font-size: calc(0.96rem * var(--art, 1)); }
   .sheet img.hero { max-height: 46vh; width: 100%; }
   .hide-btn { right: 12px; }
   .story-media { top: calc(var(--hud-h) + 8px); bottom: 40%; padding: 0 10px; }
@@ -975,7 +1005,7 @@ h1 {
   .sheet-inner { padding-left: 14px; padding-right: 14px; }
   .sheet-title { font-size: 1.5rem; }
   .sheet img.hero { max-height: 52vh; }
-  .sheet p { font-size: 1rem; line-height: 1.7; }
+  .sheet p { font-size: calc(1rem * var(--art, 1)); line-height: 1.7; }
 }
 
 @media (max-height: 560px) {

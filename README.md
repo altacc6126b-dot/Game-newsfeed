@@ -14,6 +14,12 @@ Tabs: All, Anime & JRPG, Pokemon, Trending, Releases & Trailers, Deals, Saved, C
 - Search button: find stories by title or source.
 - Save button: keeps a story in the Saved tab on this phone.
 - Share button: opens the phone share sheet, or copies the article link.
+- Undo button on the message after Hide puts the story back.
+- Text size: A- and A+ in the article view; the choice is saved on the phone.
+- Small images: cards load a resized WebP copy through `/api/img?u=...&w=800` (falls back to the full image).
+- Phone article cache: the full text of opened stories is saved on the phone, so they open at once and work offline.
+- Prefetch: the full text of the next 1-2 stories loads in the background (skipped on Save-Data or 2G).
+- Home-screen app: `manifest.webmanifest`, icons, and `sw.js` (offline page and files; `/api/` is never cached).
 - Hide button: removes a story from the feed.
 - Coming soon tab: release dates found in story titles, soonest first.
 - Deal cards show the shop name, discount and price.

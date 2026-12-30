@@ -27,6 +27,8 @@
   const MUTED_KEY = "dgf.mutedSources";
   const SEEN_KEY = "dgf.lastSeen";
   const FEED_KEY = "dgf.feedCache";
+  const ARTICLES_KEY = "dgf.articles";
+  const FONT_KEY = "dgf.fontScale";
   const SWIPE_GO = 34;      // how far you must drag to change story (px)
   const SWIPE_FAST = 0.16;  // fast flick speed (px per ms)
   const AXIS_LOCK = 6;      // direction is chosen after this small move (px)
@@ -48,8 +50,17 @@
     newCount: 0,
     loadingArticles: new Set(),
     articleTried: new Set(),
+    prefetching: new Set(),
+    fontScale: 1,
     loading: false
   };
+
+  // Article text saved on the phone (id -> { c: text, f: full }), so a story
+  // you opened once opens at once, even with no network.
+  let articleStore = {};
+  // The last hidden story, kept for the Undo button on the toast.
+  let lastHidden = null;
+  let prefetchTimer = null;
 
   let suppressClickUntil = 0;
   // A quick second tap (double tap) must not close a just-opened article or
@@ -100,6 +111,14 @@
       const v = Number(localStorage.getItem(SEEN_KEY) || 0);
       if (Number.isFinite(v) && v > 0) state.lastSeen = v;
     } catch (e) { /* no last visit time */ }
+    try {
+      const a = JSON.parse(localStorage.getItem(ARTICLES_KEY) || "{}");
+      if (a && typeof a === "object" && !Array.isArray(a)) articleStore = a;
+    } catch (e) { /* no saved articles on the phone */ }
+    try {
+      const f = Number(localStorage.getItem(FONT_KEY) || 1);
+      if (Number.isFinite(f) && f >= 0.8 && f <= 1.5) state.fontScale = f;
+    } catch (e) { /* default text size */ }
   }
 
   function saveStore() {
@@ -188,10 +207,53 @@
   }
 
   function toast(msg) {
-    toastEl.textContent = msg;
-    toastEl.classList.add("show");
     clearTimeout(toastTimer);
+    toastEl.textContent = msg;
+    toastEl.classList.remove("has-action");
+    toastEl.classList.add("show");
     toastTimer = setTimeout(() => toastEl.classList.remove("show"), 1700);
+  }
+
+  // A toast with one button, for example Undo after Hide.
+  function toastUndo(msg, label, action) {
+    clearTimeout(toastTimer);
+    toastEl.textContent = "";
+    const txt = document.createElement("span");
+    txt.textContent = msg + " ";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "undo-btn";
+    btn.textContent = label;
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      clearTimeout(toastTimer);
+      toastEl.classList.remove("show", "has-action");
+      action();
+    });
+    toastEl.append(txt, btn);
+    toastEl.classList.add("show", "has-action");
+    toastTimer = setTimeout(() => toastEl.classList.remove("show", "has-action"), 6000);
+  }
+
+  /* ===== Article text size ===== */
+
+  function applyFontScale() {
+    document.documentElement.style.setProperty("--art", String(state.fontScale));
+  }
+
+  function changeFontScale(delta) {
+    state.fontScale = Math.round(Math.min(1.5, Math.max(0.8, state.fontScale + delta)) * 100) / 100;
+    try { localStorage.setItem(FONT_KEY, String(state.fontScale)); } catch (e) { /* storage blocked */ }
+    applyFontScale();
+    toast("Text size: " + Math.round(state.fontScale * 100) + "%");
+  }
+
+  /* ===== Images: small resized copy first ===== */
+
+  function thumbWidth() { return window.innerWidth >= 600 ? 1200 : 800; }
+
+  function thumbUrl(src) {
+    return "/api/img?u=" + encodeURIComponent(src) + "&w=" + thumbWidth();
   }
 
   let lastHudH = -1;
@@ -202,15 +264,21 @@
     document.documentElement.style.setProperty("--hud-h", h + "px");
   }
 
-  // Some sites block direct image loads. Try our own image route as a fallback.
+  // The card image uses a small resized copy from /api/img. If that fails,
+  // try the direct image, then the full-size image through /api/img.
   function attachImageFallback(img, src) {
     img.addEventListener("error", () => {
-      if (!img.dataset.retried && src) {
-        img.dataset.retried = "1";
-        img.src = "/api/img?u=" + encodeURIComponent(src);
-      } else {
-        // Both the direct image and our fallback failed. Show nothing, not a broken icon.
+      const step = img.dataset.retried || "0";
+      if (!src || step === "2") {
         img.style.display = "none";
+        return;
+      }
+      if (step === "0") {
+        img.dataset.retried = "1";
+        img.src = src;
+      } else {
+        img.dataset.retried = "2";
+        img.src = "/api/img?u=" + encodeURIComponent(src);
       }
     });
   }
@@ -224,6 +292,38 @@
   // The news list sends no long text now; it comes from /api/article on open.
   function hasFullText(item) {
     return item.kind === "deal" || (!!item.full && typeof item.content === "string" && item.content.trim().length > 0);
+  }
+
+  // Save the full article text on the phone. Small posts whose text is about
+  // the same as the summary are not stored; the summary is already there.
+  function saveArticleToPhone(item) {
+    if (!item || item.kind === "deal" || !hasFullText(item)) return;
+    const text = item.content || "";
+    if (text.length <= (item.summary || "").length + 20) return;
+    articleStore[item.id] = { c: text, f: !!item.full };
+    const keys = Object.keys(articleStore);
+    let total = 0;
+    for (const k of keys) total += (articleStore[k] && articleStore[k].c ? articleStore[k].c.length : 0);
+    let i = 0;
+    while ((keys.length - i > 80 || total > 300000) && i < keys.length) {
+      const k = keys[i++];
+      total -= (articleStore[k] && articleStore[k].c ? articleStore[k].c.length : 0);
+      delete articleStore[k];
+    }
+    try { localStorage.setItem(ARTICLES_KEY, JSON.stringify(articleStore)); } catch (e) { /* storage full */ }
+  }
+
+  // Put phone-saved article text back on stories that came without it.
+  function applyPhoneArticles(items) {
+    if (!Array.isArray(items)) return;
+    for (const it of items) {
+      if (it.kind === "deal" || hasFullText(it)) continue;
+      const c = articleStore[it.id];
+      if (c && typeof c.c === "string" && c.c.length > (it.summary || "").length) {
+        it.content = c.c;
+        it.full = true;
+      }
+    }
   }
 
   // Keep the last feed on the phone so the first story shows at once on the
@@ -256,6 +356,7 @@
       c.items = c.items.filter((it) => it && it.id && it.title && !state.deleted.has(it.id));
       if (!c.items.length) return false;
       if (!Array.isArray(c.sources)) c.sources = [];
+      applyPhoneArticles(c.items);
       state.data = c;
       invalidateItems();
       return true;
@@ -584,7 +685,7 @@
     img.decoding = "async";
     img.referrerPolicy = "no-referrer";
     img.fetchPriority = "high";
-    img.src = item.image;
+    img.src = thumbUrl(item.image);
     attachImageFallback(img, item.image);
     return img;
   }
@@ -671,7 +772,30 @@
       collapseStory();
     });
     right.append(buildShareBtn(item, "sheet-share"), buildSaveBtn(item, "sheet-save"), closeBtn);
-    bar.append(left, right);
+    const sizeBox = document.createElement("span");
+    sizeBox.className = "sheet-size";
+    const smaller = document.createElement("button");
+    smaller.type = "button";
+    smaller.className = "sheet-size-btn";
+    smaller.textContent = "A\u2212";
+    smaller.title = "Smaller text";
+    smaller.setAttribute("aria-label", "Smaller text");
+    smaller.addEventListener("click", (e) => {
+      e.stopPropagation();
+      changeFontScale(-0.1);
+    });
+    const bigger = document.createElement("button");
+    bigger.type = "button";
+    bigger.className = "sheet-size-btn";
+    bigger.textContent = "A+";
+    bigger.title = "Larger text";
+    bigger.setAttribute("aria-label", "Larger text");
+    bigger.addEventListener("click", (e) => {
+      e.stopPropagation();
+      changeFontScale(0.1);
+    });
+    sizeBox.append(smaller, bigger);
+    bar.append(left, sizeBox, right);
     inner.appendChild(bar);
 
     const h2 = document.createElement("h2");
@@ -685,7 +809,7 @@
       img.alt = "";
       img.decoding = "async";
       img.referrerPolicy = "no-referrer";
-      img.src = item.image;
+      img.src = thumbUrl(item.image);
       attachImageFallback(img, item.image);
       inner.appendChild(img);
     }
@@ -890,6 +1014,8 @@
       return;
     }
     const items = currentItems();
+    clearTimeout(prefetchTimer);
+    prefetchTimer = null;
     feedEl.textContent = "";
     updateProgress();
     if (items.length === 0) {
@@ -915,6 +1041,7 @@
     }
     feedEl.appendChild(story);
     preloadNear(items, state.index);
+    prefetchNext(items, state.index);
     if (state.expanded) loadFullArticle(item);
   }
 
@@ -988,9 +1115,65 @@
       preloaded.add(it.image);
       const img = new Image();
       img.decoding = "async";
-      img.src = it.image;
+      img.referrerPolicy = "no-referrer";
+      img.src = thumbUrl(it.image);
       if (img.decode) img.decode().catch(() => {});
     });
+  }
+
+  // Get the full text of the next 1-2 stories in the background while you
+  // read, so a tap shows the whole article at once. Only stories the server
+  // already marks as full are fetched, and never on Save-Data or slow links.
+  function prefetchNext(items, index) {
+    if (!items || state.activeTab === "coming") return;
+    if (document.visibilityState === "hidden" || navigator.onLine === false) return;
+    const conn = navigator.connection;
+    if (conn && (conn.saveData || /(^|-)2g$/.test(conn.effectiveType || ""))) return;
+    const targets = [];
+    for (let k = 1; k <= 2; k++) {
+      const it = items[index + k];
+      if (!it) continue;
+      if (it.kind === "deal" || hasFullText(it) || !it.full) continue;
+      if (state.loadingArticles.has(it.id) || state.articleTried.has(it.id) || state.prefetching.has(it.id)) continue;
+      targets.push(it);
+    }
+    if (!targets.length) return;
+    prefetchTimer = setTimeout(() => {
+      prefetchTimer = null;
+      targets.forEach((it) => {
+        if (state.loadingArticles.has(it.id) || state.prefetching.has(it.id) || hasFullText(it)) return;
+        state.prefetching.add(it.id);
+        fetch("/api/article?id=" + encodeURIComponent(it.id))
+          .then((res) => {
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return res.json();
+          })
+          .then((data) => {
+            if (!data || typeof data.content !== "string" || data.content.length <= (it.content || "").length) return;
+            it.content = data.content;
+            if (data.full) it.full = true;
+            if (data.image && !it.image) it.image = data.image;
+            if (!hasFullText(it)) return;
+            syncLiveItem(it);
+            saveArticleToPhone(it);
+            const savedCopy = state.saved.find((s) => s.id === it.id);
+            if (savedCopy) {
+              savedCopy.content = it.content;
+              savedCopy.image = it.image;
+              savedCopy.full = it.full;
+              saveSavedLocal();
+            }
+            if (state.expanded) {
+              const cur = currentItem();
+              if (cur && cur.id === it.id) refreshExpanded(cur);
+            }
+          })
+          .catch(() => {
+            // Offline or failed: the normal load runs when the story is opened.
+          })
+          .finally(() => state.prefetching.delete(it.id));
+      });
+    }, 500);
   }
 
   /* ===== Open and close the full article ===== */
@@ -1084,6 +1267,7 @@
         item.full = !!(data && data.full);
         if (!hasFullText(item)) state.articleTried.delete(item.id);
         syncLiveItem(item);
+        saveArticleToPhone(item);
         const savedCopy = state.saved.find((s) => s.id === item.id);
         if (savedCopy) {
           savedCopy.content = item.content;
@@ -1093,7 +1277,10 @@
         }
       })
       .catch(() => {
+        // Could not get the text now (for example, offline). Show the calm
+        // note instead of a loading message, and try again next time.
         state.articleTried.delete(item.id);
+        item.full = false;
       })
       .finally(() => {
         clearTimeout(timer);
@@ -1136,6 +1323,10 @@
     const item = currentItem();
     if (!item) return;
     hideGuardUntil = Date.now() + 450;
+    const dataIdx = state.data ? state.data.items.findIndex((it) => it.id === item.id) : -1;
+    const dataItems = state.data ? state.data.items : null;
+    const wasSaved = state.saved.find((s) => s.id === item.id) || null;
+    const wasRead = state.read.has(item.id);
     state.expanded = false;
     state.animating = false;
     state.read.delete(item.id);
@@ -1150,7 +1341,38 @@
     enterClass = "enter-next";
     renderTabs();
     renderDeck();
-    toast("Story hidden. It will not show again.");
+    lastHidden = { item, dataItems, dataIdx, wasSaved, wasRead };
+    toastUndo("Story hidden.", "Undo", undoHide);
+  }
+
+  // Put the last hidden story back where it was.
+  function undoHide() {
+    const h = lastHidden;
+    lastHidden = null;
+    if (!h || !state.data) return;
+    state.deleted.delete(h.item.id);
+    if (h.wasRead) state.read.add(h.item.id);
+    if (h.wasSaved && !state.saved.some((s) => s.id === h.item.id)) state.saved.unshift(h.wasSaved);
+    const list = h.dataItems || state.data.items;
+    if (list && !list.some((it) => it.id === h.item.id)) {
+      if (h.dataIdx >= 0 && h.dataIdx <= list.length) list.splice(h.dataIdx, 0, h.item);
+      else list.push(h.item);
+    }
+    if (list !== state.data.items) {
+      if (!state.data.items.some((it) => it.id === h.item.id)) state.data.items.push(h.item);
+      // Keep the newest-first order the feed was built with.
+      state.data.items.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    }
+    saveStore();
+    saveSavedLocal();
+    invalidateItems();
+    const items = currentItems();
+    const i = items.findIndex((it) => it.id === h.item.id);
+    if (i >= 0) state.index = i;
+    enterClass = "enter-prev";
+    renderTabs();
+    renderDeck();
+    toast("Story restored.");
   }
 
   /* ===== Swipe gestures ===== */
@@ -1408,6 +1630,8 @@
       "On the first story, pull down to refresh the feed.",
       "Tap \u2606 Save to keep a story in the Saved tab. Saved stories stay on this phone.",
       "Tap \u2197 Share to send the story link to a friend or copy it.",
+      "In an article, use A\u2212 and A+ in the top row to change the text size.",
+      "After Hide, tap Undo on the message to get the story back.",
       "Tap the search button to find stories by title or source.",
       "Coming soon lists release dates from story titles, soonest first.",
       "Press Hide to remove a story from your feed.",
@@ -1565,7 +1789,9 @@
         });
       }
 
-      // Drop saved hidden and read marks for stories that left the feed.
+      // Put back article text saved on the phone, then drop saved hidden and
+      // read marks for stories that left the feed.
+      applyPhoneArticles(data.items);
       const present = new Set(data.items.map((i) => i.id));
       for (const id of [...state.deleted]) if (!present.has(id)) state.deleted.delete(id);
       for (const id of [...state.read]) if (!present.has(id)) state.read.delete(id);
@@ -1755,6 +1981,7 @@
   }
 
   loadStore();
+  applyFontScale();
   syncHudHeight();
   if (restoreFeedCache()) {
     // Show the last feed at once, then quietly get the newest stories.
@@ -1764,5 +1991,14 @@
     load(false, 0, true);
   } else {
     load(false);
+  }
+
+  // Offline helper and home-screen app (optional; the page works without it).
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      try {
+        navigator.serviceWorker.register("/sw.js").catch(() => { /* optional */ });
+      } catch (e) { /* optional */ }
+    });
   }
 })();
