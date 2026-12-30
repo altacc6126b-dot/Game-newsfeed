@@ -164,13 +164,14 @@ async function readImageEdge(key) {
 function allowedImageKey(u) {
   return "https://daily-game-feed.internal/allowed/" + hashId(u);
 }
-function rememberAllowedImage(ctx, u) {
+async function rememberAllowedImage(ctx, u) {
   if (!u) return;
+  const had = allowedImages.has(u);
   allowedImages.add(u);
-  if (typeof caches === "undefined" || !caches.default) return;
-  const put = caches.default.put(allowedImageKey(u), new Response("1", { headers: { "Cache-Control": "public, max-age=86400" } })).catch(() => {});
-  if (ctx && ctx.waitUntil) { try { ctx.waitUntil(put); } catch { /* ignore */ } return; }
-  return put;
+  if (had || typeof caches === "undefined" || !caches.default) return;
+  // Wait for the marker before the article reply leaves, so the very next
+  // image request (on any Worker copy) already finds it.
+  await caches.default.put(allowedImageKey(u), new Response("1", { headers: { "Cache-Control": "public, max-age=86400" } })).catch(() => {});
 }
 async function isAllowedImage(u) {
   if (allowedImages.has(u)) return true;
@@ -1003,12 +1004,12 @@ async function handleApi(request, url, ctx) {
       if (edge.content && edge.content.length > (item.content || "").length + 40) item.content = edge.content;
       if (!item.image && edge.image) item.image = edge.image;
       if (edge.full) item.full = true;
-      if (item.image) rememberAllowedImage(ctx, item.image);
+      if (item.image) await rememberAllowedImage(ctx, item.image);
       return json({ id: item.id, content: item.content, image: item.image, full: !!item.full, ok: !!(edge.ok || edge.full) });
     }
     let result = { ok: false };
     try { result = await completeArticle(item); } catch { /* keep the teaser */ }
-    if (item.image) rememberAllowedImage(ctx, item.image);
+    if (item.image) await rememberAllowedImage(ctx, item.image);
     const payload = { id: item.id, content: item.content, image: item.image, full: !!item.full, ok: !!(result && result.ok) };
     try { await writeArticleEdge(ctx, id, payload); } catch { /* cache is optional */ }
     return json(payload);
