@@ -166,12 +166,14 @@ function allowedImageKey(u) {
 }
 async function rememberAllowedImage(ctx, u) {
   if (!u) return;
-  const had = allowedImages.has(u);
   allowedImages.add(u);
-  if (had || typeof caches === "undefined" || !caches.default) return;
-  // Wait for the marker before the article reply leaves, so the very next
-  // image request (on any Worker copy) already finds it.
-  await caches.default.put(allowedImageKey(u), new Response("1", { headers: { "Cache-Control": "public, max-age=86400" } })).catch(() => {});
+  if (typeof caches === "undefined" || !caches.default) return;
+  // Write the marker on every call (one tiny cache entry). Wait for it before
+  // the article reply leaves, so the very next image request on any Worker
+  // copy already finds it.
+  try {
+    await caches.default.put(allowedImageKey(u), new Response("1", { headers: { "Cache-Control": "public, max-age=86400" } }));
+  } catch { /* the allow-list in memory still works */ }
 }
 async function isAllowedImage(u) {
   if (allowedImages.has(u)) return true;
