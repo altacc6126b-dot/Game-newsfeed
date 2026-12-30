@@ -1121,9 +1121,9 @@
     });
   }
 
-  // Get the full text of the next 1-2 stories in the background while you
-  // read, so a tap shows the whole article at once. Only stories the server
-  // already marks as full are fetched, and never on Save-Data or slow links.
+  // Get the full text of the next 1-2 news stories in the background while
+  // you read, so a tap shows the whole article at once. Skipped on Save-Data,
+  // 2G, or when the phone is offline.
   function prefetchNext(items, index) {
     if (!items || state.activeTab === "coming") return;
     if (document.visibilityState === "hidden" || navigator.onLine === false) return;
@@ -1133,7 +1133,7 @@
     for (let k = 1; k <= 2; k++) {
       const it = items[index + k];
       if (!it) continue;
-      if (it.kind === "deal" || hasFullText(it) || !it.full) continue;
+      if (it.kind === "deal" || hasFullText(it)) continue;
       if (state.loadingArticles.has(it.id) || state.articleTried.has(it.id) || state.prefetching.has(it.id)) continue;
       targets.push(it);
     }
