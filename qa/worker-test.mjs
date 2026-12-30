@@ -38,7 +38,7 @@ ok("items present", items.length > 0, "n=" + items.length);
 ok("all links http(s)", items.every((i) => /^https?:\/\//i.test(i.link)));
 ok("all tags arrays", items.every((i) => Array.isArray(i.tags) && i.tags.length > 0));
 ok("unique ids", new Set(items.map((i) => i.id)).size === items.length);
-ok("sources 15", Array.isArray(news.sources) && news.sources.length === 15, "ok=" + news.sources.filter((s) => s.ok).length);
+ok("sources 18", Array.isArray(news.sources) && news.sources.length === 18, "ok=" + news.sources.filter((s) => s.ok).length);
 ok("hidden counts numeric", Number.isFinite(news.hiddenSwitch2) && Number.isFinite(news.hiddenSports), news.hiddenSwitch2 + "/" + news.hiddenSports);
 
 // second news call must be served from memory (no new feed fetches)

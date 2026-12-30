@@ -12,6 +12,9 @@ const FEEDS = [
   { name: "IGN", url: "https://feeds.feedburner.com/ign/games-all", kind: "news", topic: "trending" },
   { name: "GameSpot", url: "https://www.gamespot.com/feeds/mashup/", kind: "news", topic: "trending" },
   { name: "Eurogamer", url: "https://www.eurogamer.net/feed", kind: "news", topic: "trending" },
+  { name: "Nintendo Life", url: "https://www.nintendolife.com/feeds/latest", kind: "news", topic: "trending" },
+  { name: "Push Square", url: "https://www.pushsquare.com/feeds/latest", kind: "news", topic: "trending" },
+  { name: "VGC", url: "https://www.videogameschronicle.com/feed/", kind: "news", topic: "trending" },
   { name: "Steam Deals", url: "https://game-deals.app/rss/discounts/steam", kind: "deal", topic: "deals" },
   { name: "GOG Deals", url: "https://game-deals.app/rss/discounts/gog", kind: "deal", topic: "deals" },
   { name: "Free Games", url: "https://game-deals.app/rss/free", kind: "deal", topic: "deals" },
@@ -129,6 +132,41 @@ const imageCache = new Map(); // url -> { type, buf }
 const IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 let imageCacheBytes = 0;
 let allowedImages = new Set();
+
+// Small error counts sent by the page (for example article timeouts). Plain
+// numbers only, never Promises. Shown in /api/health.
+const clientErrors = Object.create(null);
+const CLIENT_ERROR_KEYS = new Set(["article_timeout", "article_fail", "article_short", "image_fail", "feed_fail", "storage_fail", "sw_fail"]);
+function noteClientError(k) {
+  if (!CLIENT_ERROR_KEYS.has(k)) return;
+  clientErrors[k] = Math.min(1000000, (clientErrors[k] || 0) + 1);
+}
+
+// Images are cached at the edge too, so every Worker copy and every visitor in
+// the same area gets the same resized picture at once.
+function imageEdgeKey(key) {
+  return "https://daily-game-feed.internal/img/" + hashId(key);
+}
+async function readImageEdge(key) {
+  if (typeof caches === "undefined" || !caches.default) return null;
+  try {
+    const hit = await caches.default.match(imageEdgeKey(key));
+    if (!hit) return null;
+    const type = hit.headers.get("content-type") || "image/webp";
+    const buf = await hit.arrayBuffer();
+    if (!buf || buf.byteLength === 0) return null;
+    return { type, buf };
+  } catch { return null; }
+}
+function writeImageEdge(ctx, key, type, buf, maxAge) {
+  if (typeof caches === "undefined" || !caches.default) return;
+  const put = caches.default.put(
+    imageEdgeKey(key),
+    new Response(buf, { headers: { "Content-Type": type, "Cache-Control": "public, max-age=" + maxAge } })
+  ).catch(() => {});
+  if (ctx && ctx.waitUntil) { try { ctx.waitUntil(put); } catch { /* ignore */ } return; }
+  return put;
+}
 
 // Keep the image cache under its byte and entry limits by dropping the oldest
 // entries only, not the whole cache (repeated clears caused re-downloads).
@@ -340,6 +378,16 @@ async function fetchFeed(feed) {
     }
   }
   throw lastErr;
+}
+
+// Video pages (for example GameSpot /videos/...) carry only a short
+// description. The card marks them as video, and the article sheet points to
+// the video page instead of asking for text that does not exist.
+function isVideoLink(u) {
+  try {
+    const p = new URL(u).pathname;
+    return /\/videos?\//i.test(p);
+  } catch { return false; }
 }
 
 function normalizeLink(u) {
@@ -729,6 +777,7 @@ function buildFeed(allItems) {
 
     const tags = classify(it, { topic: it.sourceTopic, kind: it.kind });
     kept.push({
+      video: isVideoLink(linkKey),
       id: hashId(linkKey),
       title: it.title,
       link: linkKey,
@@ -951,51 +1000,87 @@ async function handleApi(request, url, ctx) {
         generatedAt: data.generatedAt,
         stories: data.items.length,
         sources: data.sources.map((s) => ({ name: s.name, ok: s.ok, count: s.count })),
-        failed: failed.map((s) => s.name)
+        failed: failed.map((s) => s.name),
+        client: Object.assign({}, clientErrors)
       }, failed.length === 0 && data.items.length > 0 ? 200 : 503);
     } catch (err) {
       return json({ ok: false, error: String(err && err.message || err) }, 503);
     }
   }
 
+  // Small error counters from the page. GET only, fixed key names, no story
+  // data, so it stays light and safe to call with keepalive.
+  if (url.pathname === "/api/report") {
+    noteClientError(url.searchParams.get("k") || "");
+    return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+  }
+
   if (url.pathname === "/api/img") {
     const u = url.searchParams.get("u") || "";
     let target = null;
     try { target = new URL(u); } catch { target = null; }
-    // A fresh worker may not have the feed in memory yet. Load it first so the
-    // image allow-list is filled.
-    if (target && /^https?:$/.test(target.protocol) && !allowedImages.has(u)) {
-      try { await getNews(false); } catch { /* keep the 404 below */ }
-    }
-    if (!target || !/^https?:$/.test(target.protocol) || !allowedImages.has(u)) {
+    if (!target || !/^https?:$/.test(target.protocol)) {
       return new Response("Not found", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
     }
     const wRaw = parseInt(url.searchParams.get("w") || "", 10);
     const w = Number.isFinite(wRaw) && wRaw >= 120 && wRaw <= 1600 ? wRaw : 0;
     const cacheKey = w ? u + "#" + w : u;
-    const hit = imageCache.get(cacheKey);
-    if (hit) {
+    const RESIZED_MAX_AGE = 604800;
+    const FULL_MAX_AGE = 86400;
+
+    // 1. Memory, then the shared edge cache. Both only hold images that
+    // passed the allow-list before, so a hit needs no feed wait at all.
+    const memHit = imageCache.get(cacheKey);
+    if (memHit) {
       imageCache.delete(cacheKey);
-      imageCache.set(cacheKey, hit);
-      return new Response(hit.buf, { headers: { "Content-Type": hit.type, "Cache-Control": "public, max-age=86400" } });
+      imageCache.set(cacheKey, memHit);
+      return new Response(memHit.buf, { headers: { "Content-Type": memHit.type, "Cache-Control": "public, max-age=" + (w ? RESIZED_MAX_AGE : FULL_MAX_AGE) + (w ? ", immutable" : "") } });
     }
-    // A smaller WebP copy for phones: much less data, same picture. If the
-    // resize service fails, the full image is sent below instead.
+    const edgeHit = await readImageEdge(cacheKey);
+    if (edgeHit) {
+      putImageCache(cacheKey, edgeHit.type, edgeHit.buf);
+      return new Response(edgeHit.buf, { headers: { "Content-Type": edgeHit.type, "Cache-Control": "public, max-age=" + (w ? RESIZED_MAX_AGE : FULL_MAX_AGE) + (w ? ", immutable" : "") } });
+    }
+
+    // A fresh worker may not have the feed in memory yet. Load it first so the
+    // image allow-list is filled.
+    if (!allowedImages.has(u)) {
+      try { await getNews(false); } catch { /* keep the 404 below */ }
+    }
+    if (!allowedImages.has(u)) {
+      return new Response("Not found", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    }
+
+    const isImageType = (t) => /^image\/(webp|jpeg|jpg|png|avif|gif)$/.test(t);
+    const resizedHeader = { "Content-Type": "", "Cache-Control": "public, max-age=" + RESIZED_MAX_AGE + ", immutable" };
+
+    // 2. A smaller WebP copy for phones: much less data, fast on slow phones.
+    // Try wsrv.nl first, then wp.com Photon as a second resize helper, so one
+    // outside service cannot slow the feed. If both fail, send the full image.
     if (w) {
-      try {
-        const r = await fetch("https://wsrv.nl/?url=" + encodeURIComponent(u) + "&w=" + w + "&output=webp&q=70&we", {
+      const tryResize = async (name, src, timeoutMs) => {
+        const r = await fetch(src, {
           headers: { "User-Agent": BROWSER_UA, Accept: "image/webp,image/*,*/*;q=0.8" },
-          signal: AbortSignal.timeout(7000)
+          signal: AbortSignal.timeout(timeoutMs)
         });
         const type = (r.headers.get("content-type") || "").split(";")[0].trim();
-        if (r.ok && type.startsWith("image/")) {
-          const buf = await r.arrayBuffer();
-          if (buf.byteLength > 0 && buf.byteLength <= 4 * 1024 * 1024) {
-            putImageCache(cacheKey, type, buf);
-            return new Response(buf, { headers: { "Content-Type": type, "Cache-Control": "public, max-age=86400" } });
-          }
-        }
-      } catch { /* resize is optional; use the full image below */ }
+        if (!r.ok || !isImageType(type)) throw new Error(name + " not an image");
+        const buf = await r.arrayBuffer();
+        if (buf.byteLength === 0 || buf.byteLength > 4 * 1024 * 1024) throw new Error(name + " bad size");
+        return { type, buf };
+      };
+      const sources = [
+        ["wsrv", "https://wsrv.nl/?url=" + encodeURIComponent(u) + "&w=" + w + "&output=webp&q=60&we", 5000],
+        ["photon", "https://i0.wp.com/" + target.host + target.pathname + "?w=" + w + "&quality=60&strip=all", 4500]
+      ];
+      for (const [name, src, timeoutMs] of sources) {
+        try {
+          const got = await tryResize(name, src, timeoutMs);
+          putImageCache(cacheKey, got.type, got.buf);
+          writeImageEdge(ctx, cacheKey, got.type, got.buf, RESIZED_MAX_AGE);
+          return new Response(got.buf, { headers: { "Content-Type": got.type, "Cache-Control": "public, max-age=" + RESIZED_MAX_AGE + ", immutable" } });
+        } catch { /* try the next resize helper */ }
+      }
     }
     try {
       const fetchImage = async (src, referer) => {
@@ -1020,7 +1105,8 @@ async function handleApi(request, url, ctx) {
         got = await fetchImage("https://i0.wp.com/" + target.host + target.pathname + target.search, "");
       }
       putImageCache(cacheKey, got.type, got.buf);
-      return new Response(got.buf, { headers: { "Content-Type": got.type, "Cache-Control": "public, max-age=3600" } });
+      writeImageEdge(ctx, cacheKey, got.type, got.buf, FULL_MAX_AGE);
+      return new Response(got.buf, { headers: { "Content-Type": got.type, "Cache-Control": "public, max-age=" + FULL_MAX_AGE } });
     } catch {
       return new Response("Could not load image", { status: 502, headers: { "Content-Type": "text/plain; charset=utf-8" } });
     }

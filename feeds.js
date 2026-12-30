@@ -16,6 +16,9 @@ module.exports = [
   { name: "IGN", url: "https://feeds.feedburner.com/ign/games-all", kind: "news", topic: "trending" },
   { name: "GameSpot", url: "https://www.gamespot.com/feeds/mashup/", kind: "news", topic: "trending" },
   { name: "Eurogamer", url: "https://www.eurogamer.net/feed", kind: "news", topic: "trending" },
+  { name: "Nintendo Life", url: "https://www.nintendolife.com/feeds/latest", kind: "news", topic: "trending" },
+  { name: "Push Square", url: "https://www.pushsquare.com/feeds/latest", kind: "news", topic: "trending" },
+  { name: "VGC", url: "https://www.videogameschronicle.com/feed/", kind: "news", topic: "trending" },
 
   // Deals and discounts (Steam Deck / Windows and mobile friendly stores)
   { name: "Steam Deals", url: "https://game-deals.app/rss/discounts/steam", kind: "deal", topic: "deals" },

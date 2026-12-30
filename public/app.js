@@ -70,6 +70,17 @@
   let enterClass = "";
   let toastTimer = null;
 
+  // Send one small anonymous error counter per kind per visit, so problems on
+  // real phones show up in /api/health. Never sends story text or ids.
+  const reportedOnce = new Set();
+  function report(kind) {
+    if (reportedOnce.has(kind)) return;
+    reportedOnce.add(kind);
+    try {
+      fetch("/api/report?k=" + encodeURIComponent(kind), { cache: "no-store", keepalive: true }).catch(() => {});
+    } catch (e) { /* reporting is optional */ }
+  }
+
   const feedEl = document.getElementById("feed");
   const tabsEl = document.getElementById("tabs");
   const todayLine = document.getElementById("todayLine");
@@ -257,9 +268,10 @@
 
   /* ===== Images: small resized copy first ===== */
 
-  // 800 px is sharp on phones (about 2x the card width) and big enough for the
-  // wide layout, while keeping the picture small (often 10-15x less data).
-  function thumbWidth() { return 800; }
+  // 600 px is still sharp on a phone card (the card is about 400 px wide) and
+  // much smaller and faster than 800 px. The same copy is used for the card
+  // photo and the article photo, so opening a story needs no new download.
+  function thumbWidth() { return 600; }
 
   function thumbUrl(src) {
     return "/api/img?u=" + encodeURIComponent(src) + "&w=" + thumbWidth();
@@ -280,6 +292,7 @@
       const step = img.dataset.retried || "0";
       if (!src || step === "2") {
         img.style.display = "none";
+        report("image_fail");
         return;
       }
       if (step === "0") {
@@ -321,7 +334,7 @@
       total -= (articleStore[k] && articleStore[k].c ? articleStore[k].c.length : 0);
       delete articleStore[k];
     }
-    try { localStorage.setItem(ARTICLES_KEY, JSON.stringify(articleStore)); } catch (e) { /* storage full */ }
+    try { localStorage.setItem(ARTICLES_KEY, JSON.stringify(articleStore)); } catch (e) { /* storage full */ report("storage_fail"); }
   }
 
   // Put phone-saved article text back on stories that came without it.
@@ -349,11 +362,11 @@
         items: data.items.map((it) => ({
           id: it.id, title: it.title, link: it.link, date: it.date, timestamp: it.timestamp,
           summary: it.summary, content: "", full: !!it.full, image: it.image, author: it.author,
-          source: it.source, kind: it.kind, tags: it.tags
+          source: it.source, kind: it.kind, tags: it.tags, video: !!it.video
         }))
       };
       localStorage.setItem(FEED_KEY, JSON.stringify(light));
-    } catch (e) { /* storage is full or blocked */ }
+    } catch (e) { /* storage is full or blocked */ report("storage_fail"); }
   }
 
   function restoreFeedCache() {
@@ -487,7 +500,7 @@
     return {
       id: item.id, title: item.title, link: item.link, date: item.date, timestamp: item.timestamp,
       summary: item.summary, content: item.content, full: !!item.full, image: item.image,
-      author: item.author, source: item.source, kind: item.kind, tags: (item.tags || []).slice()
+      author: item.author, source: item.source, kind: item.kind, tags: (item.tags || []).slice(), video: !!item.video
     };
   }
   function isSaved(id) { return state.saved.some((s) => s.id === id); }
@@ -764,6 +777,12 @@
       n += 1;
       tags.appendChild(pill);
     });
+    if (item.video) {
+      const pv = document.createElement("span");
+      pv.className = "pill pill-video";
+      pv.textContent = "Video";
+      tags.appendChild(pv);
+    }
     if (read) {
       const pr = document.createElement("span");
       pr.className = "pill pill-read";
@@ -866,6 +885,10 @@
       if (state.loadingArticles.has(item.id) || item.full) {
         note.className = "loading-note";
         note.textContent = "Loading the full article...";
+      } else if (item.video) {
+        // A video page has no article text. Say so plainly and point to the video.
+        note.className = "more-note";
+        note.textContent = "This is a video page on " + (item.source || "the source site") + ". Open it to watch the video.";
       } else {
         note.className = "more-note";
         note.textContent = "The rest of this story is on " + (item.source || "the source site") + ". Use the link below to read it.";
@@ -882,7 +905,7 @@
       link.href = linkHref;
       link.target = "_blank";
       link.rel = "noopener noreferrer";
-      link.textContent = "Open on " + (item.source || "source site") + " \u2197";
+      link.textContent = (item.video && !hasFullText(item) ? "Watch on " : "Open on ") + (item.source || "source site") + " \u2197";
       end.appendChild(link);
     }
     const tip = document.createElement("span");
@@ -896,14 +919,18 @@
   function buildStory(item, total) {
     const read = state.read.has(item.id);
     const story = document.createElement("article");
-    story.className = "story" + (read ? " read" : "") + (state.expanded ? " expanded" : "");
+    story.className = "story" + (read ? " read" : "") + (state.expanded ? " expanded" : "") + (!item.image ? " no-image" : "") + (item.video ? " is-video" : "");
     story.dataset.id = item.id;
     story.setAttribute("role", "group");
     story.setAttribute("aria-label", item.title || "Untitled");
 
     const bgWrap = document.createElement("div");
     bgWrap.className = "story-bg";
-    bgWrap.appendChild(buildBgEmpty(item));
+    const bgEmpty = buildBgEmpty(item);
+    // A story with no picture gets a large soft letter of its source, so the
+    // card looks made on purpose instead of empty.
+    if (!item.image) bgEmpty.textContent = String(item.source || "?").trim().charAt(0).toUpperCase() || "?";
+    bgWrap.appendChild(bgEmpty);
     bgWrap.appendChild(buildScrim());
     story.appendChild(bgWrap);
 
@@ -947,7 +974,7 @@
     idx.textContent = (state.index + 1) + " / " + total;
     const hint = document.createElement("span");
     hint.className = "story-hint";
-    hint.textContent = read ? "Tap to read again" : "Tap to read";
+    hint.textContent = read ? (item.video ? "Tap for video details" : "Tap to read again") : (item.video ? "Tap for video details" : "Tap to read");
     foot.append(idx, hint);
     body.appendChild(foot);
 
@@ -1129,7 +1156,9 @@
   // Each image is decoded only once.
   const preloaded = new Set();
   function preloadNear(items, index) {
-    [index + 1, index - 1].forEach((i) => {
+    // Next three cards and the one before, so a fast swipe lands on a ready
+    // picture. The first resize of an image can take about a second.
+    [index + 1, index + 2, index + 3, index - 1].forEach((i) => {
       const it = items[i];
       if (!it || !it.image || preloaded.has(it.image)) return;
       if (preloaded.size > 200) preloaded.clear();
@@ -1287,6 +1316,7 @@
         // short, keep the note and try again the next time the story is opened.
         item.full = !!(data && data.full);
         if (!hasFullText(item)) state.articleTried.delete(item.id);
+        if (!hasFullText(item) && data && data.full === false) report("article_short");
         syncLiveItem(item);
         saveArticleToPhone(item);
         const savedCopy = state.saved.find((s) => s.id === item.id);
@@ -1297,9 +1327,10 @@
           saveSavedLocal();
         }
       })
-      .catch(() => {
+      .catch((err) => {
         // Could not get the text now (for example, offline). Show the calm
         // note instead of a loading message, and try again next time.
+        report(err && err.name === "AbortError" ? "article_timeout" : "article_fail");
         state.articleTried.delete(item.id);
         item.full = false;
       })
@@ -1691,15 +1722,41 @@
       pTap.textContent = "Tap a source to hide or show its stories. Hidden sources stay hidden on this phone.";
       infoCard.appendChild(pTap);
 
+      // How many stories of each source have their full text in the app.
+      const cov = new Map();
+      let covFull = 0, covTotal = 0;
+      d.items.forEach((it) => {
+        if (it.kind === "deal") return;
+        const c = cov.get(it.source) || { total: 0, full: 0 };
+        c.total += 1;
+        if (it.full) c.full += 1;
+        cov.set(it.source, c);
+        covTotal += 1;
+        if (it.full) covFull += 1;
+      });
+      const pCov = document.createElement("p");
+      pCov.textContent = covTotal ? (covFull + " of " + covTotal + " news stories have full text in the app.") : "";
+      if (pCov.textContent) infoCard.appendChild(pCov);
+
       const srcList = document.createElement("div");
       srcList.className = "src-list";
       d.sources.forEach((s) => {
         const off = state.muted.has(s.name);
+        const c = cov.get(s.name);
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "src-toggle" + (off ? " off" : "") + (s.ok ? "" : " bad");
-        btn.textContent = (off ? "\u2715 " : "\u2713 ") + s.name;
-        btn.title = off ? "Hidden. Tap to show its stories." : "Shown. Tap to hide its stories.";
+        const nm = document.createElement("span");
+        nm.textContent = (off ? "\u2715 " : "\u2713 ") + s.name;
+        btn.appendChild(nm);
+        if (c && c.total) {
+          const cv = document.createElement("span");
+          cv.className = "src-cov";
+          cv.textContent = c.full + "/" + c.total + " full";
+          btn.appendChild(cv);
+        }
+        btn.title = (off ? "Hidden. Tap to show its stories." : "Shown. Tap to hide its stories.") +
+          (c && c.total ? " " + c.full + " of " + c.total + " stories have full text." : "");
         btn.setAttribute("aria-pressed", off ? "false" : "true");
         btn.addEventListener("click", () => {
           if (state.muted.has(s.name)) state.muted.delete(s.name); else state.muted.add(s.name);
@@ -1866,6 +1923,7 @@
       if (!hadData && !force && !attempt && fastFail) {
         setTimeout(() => { if (!state.data) load(false, 1); }, 800);
       } else if (!hadData) {
+        report("feed_fail");
         feedEl.textContent = "";
         const box = document.createElement("div");
         box.className = "deck-state";
@@ -1877,6 +1935,7 @@
         box.appendChild(p);
         feedEl.appendChild(box);
       } else if (force) {
+        report("feed_fail");
         toast("Refresh failed. Try again in a moment.");
       }
     } finally {
@@ -2015,7 +2074,7 @@
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", () => {
       try {
-        navigator.serviceWorker.register("/sw.js").catch(() => { /* optional */ });
+        navigator.serviceWorker.register("/sw.js").catch(() => { report("sw_fail"); /* optional */ });
       } catch (e) { /* optional */ }
     });
   }
