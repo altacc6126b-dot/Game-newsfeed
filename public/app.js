@@ -402,6 +402,59 @@
     }
   }
 
+  /* ===== Share a story ===== */
+
+  function shareStory(item) {
+    const url = safeLink(item.link);
+    if (!url) {
+      toast("This story has no link to share.");
+      return;
+    }
+    const title = item.title || "Daily Game Feed";
+    if (navigator.share) {
+      try {
+        navigator.share({ title: title, text: title, url: url }).catch(() => { /* closed or blocked */ });
+        return;
+      } catch (e) { /* fall through to copy */ }
+    }
+    const done = () => toast("Link copied.");
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(url).then(done).catch(() => copyText(url, done));
+    } else {
+      copyText(url, done);
+    }
+  }
+
+  function copyText(text, done) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+      done();
+    } catch (e) {
+      toast("Could not copy the link.");
+    }
+  }
+
+  function buildShareBtn(item, cls) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = cls || "share-btn";
+    b.textContent = "\u2197 Share";
+    b.title = "Share this story";
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      shareStory(item);
+    });
+    return b;
+  }
+
   /* ===== Header extras: search row, new pill, progress ===== */
 
   function syncSearchUi() {
@@ -572,7 +625,7 @@
       e.stopPropagation();
       collapseStory();
     });
-    right.append(buildSaveBtn(item, "sheet-save"), closeBtn);
+    right.append(buildShareBtn(item, "sheet-share"), buildSaveBtn(item, "sheet-save"), closeBtn);
     bar.append(left, right);
     inner.appendChild(bar);
 
@@ -724,6 +777,7 @@
       actions.appendChild(tb);
     }
     actions.appendChild(buildSaveBtn(item, ""));
+    actions.appendChild(buildShareBtn(item, ""));
     const hide = document.createElement("button");
     hide.type = "button";
     hide.className = "hide-btn";
@@ -1306,6 +1360,7 @@
       "Swipe up for the next story. Swipe down for the previous story.",
       "On the first story, pull down to refresh the feed.",
       "Tap \u2606 Save to keep a story in the Saved tab. Saved stories stay on this phone.",
+      "Tap \u2197 Share to send the story link to a friend or copy it.",
       "Tap the search button to find stories by title or source.",
       "Coming soon lists release dates from story titles, soonest first.",
       "Press Hide to remove a story from your feed.",

@@ -505,6 +505,7 @@ h1 {
 }
 .card-actions .save-btn.saved { border-color: rgba(109, 75, 214, 0.6); background: rgba(238, 231, 255, 0.96); color: #4a2f9c; }
 .card-actions .trailer-btn:hover { border-color: var(--blue); background: rgba(222, 240, 255, 0.96); color: #0d5387; }
+.card-actions .share-btn:hover { border-color: var(--accent); background: rgba(238, 231, 255, 0.96); color: #4a2f9c; }
 
 /* Deal shop and price line */
 .deal-badge {
@@ -627,9 +628,10 @@ h1 {
 
 .sheet-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
   margin-bottom: 12px;
   color: var(--muted);
   font-size: 0.78rem;
@@ -659,6 +661,18 @@ h1 {
 }
 .sheet-save.saved { border-color: rgba(109, 75, 214, 0.55); background: #efe8ff; color: #4a2f9c; }
 .sheet-save:hover { border-color: var(--accent); }
+.sheet-share {
+  padding: 7px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: #f4f5f9;
+  color: var(--text);
+  font-weight: 650;
+  font-size: 0.78rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.sheet-share:hover { border-color: var(--accent); }
 
 .sheet-title {
   margin: 0 0 12px;

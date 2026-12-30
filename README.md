@@ -13,6 +13,7 @@ Tabs: All, Anime & JRPG, Pokemon, Trending, Releases & Trailers, Deals, Saved, C
 - On the first story, pull down to refresh the feed.
 - Search button: find stories by title or source.
 - Save button: keeps a story in the Saved tab on this phone.
+- Share button: opens the phone share sheet, or copies the article link.
 - Hide button: removes a story from the feed.
 - Coming soon tab: release dates found in story titles, soonest first.
 - Deal cards show the shop name, discount and price.
