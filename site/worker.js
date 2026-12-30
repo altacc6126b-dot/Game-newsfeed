@@ -1074,6 +1074,22 @@ async function handleApi(request, url, ctx) {
     if (!(await isAllowedImage(u))) {
       try { await getNews(false); } catch { /* keep the 404 below */ }
     }
+    // A story without a feed picture can get one from its article page (for
+    // example og:image). The page sends the story id with the image request, so
+    // any Worker copy can allow it when the picture is from the same site as
+    // the story link.
+    if (!(await isAllowedImage(u)) && memCache.data) {
+      const sid = url.searchParams.get("id") || "";
+      const story = sid ? memCache.data.items.find((it) => it.id === sid) : null;
+      if (story && /^https?:\/\//i.test(story.link)) {
+        try {
+          const base = (h) => h.toLowerCase().replace(/^www\./, "").split(".").slice(-2).join(".");
+          const sh = base(new URL(story.link).hostname);
+          const ih = base(target.hostname);
+          if (sh && ih && sh === ih) allowedImages.add(u);
+        } catch { /* keep the 404 below */ }
+      }
+    }
     if (!(await isAllowedImage(u))) {
       return new Response("Not found", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
     }

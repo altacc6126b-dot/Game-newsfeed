@@ -273,8 +273,11 @@
   // photo and the article photo, so opening a story needs no new download.
   function thumbWidth() { return 600; }
 
-  function thumbUrl(src) {
-    return "/api/img?u=" + encodeURIComponent(src) + "&w=" + thumbWidth();
+  // The story id lets the Worker allow a picture found on the article page
+  // (it may come from the same site as the story even when the feed had none).
+  function thumbUrl(src, item) {
+    const id = item && item.id ? "&id=" + encodeURIComponent(item.id) : "";
+    return "/api/img?u=" + encodeURIComponent(src) + "&w=" + thumbWidth() + id;
   }
 
   let lastHudH = -1;
@@ -719,7 +722,7 @@
     img.decoding = "async";
     img.referrerPolicy = "no-referrer";
     img.fetchPriority = "high";
-    img.src = thumbUrl(item.image);
+    img.src = thumbUrl(item.image, item);
     attachImageFallback(img, item.image);
     return img;
   }
@@ -849,7 +852,7 @@
       img.alt = "";
       img.decoding = "async";
       img.referrerPolicy = "no-referrer";
-      img.src = thumbUrl(item.image);
+      img.src = thumbUrl(item.image, item);
       attachImageFallback(img, item.image);
       inner.appendChild(img);
     }
@@ -1166,7 +1169,7 @@
       const img = new Image();
       img.decoding = "async";
       img.referrerPolicy = "no-referrer";
-      img.src = thumbUrl(it.image);
+      img.src = thumbUrl(it.image, it);
       if (img.decode) img.decode().catch(() => {});
     });
   }
