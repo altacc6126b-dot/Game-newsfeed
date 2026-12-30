@@ -236,7 +236,10 @@
     });
     toastEl.append(txt, btn);
     toastEl.classList.add("show", "has-action");
-    toastTimer = setTimeout(() => toastEl.classList.remove("show", "has-action"), 6000);
+    toastTimer = setTimeout(() => {
+      toastEl.classList.remove("show", "has-action");
+      toastEl.textContent = "";
+    }, 6000);
   }
 
   /* ===== Article text size ===== */
@@ -458,6 +461,9 @@
   // Only titles that talk about a launch or release count. A date in a title
   // like "event starts Dec. 30" or "reveal on Jan. 5" is not a release date.
   const RELEASE_WORD_RE = /\b(launch\w*|releas\w*|arriv\w*|drops?|dropping|debut\w*|premiere\w*|available|hits?|starts?|begins?|set for|delayed|comes out|coming out)\b/i;
+  // A date about an event, reveal, beta, test, stream or trailer is not a
+  // release date, even when the title uses a word like "starts" or "set for".
+  const NOT_RELEASE_RE = /\b(event|events|reveal\w*|beta|betas|test|tests|testing|showcase|stream\w*|preview\w*|demo|demos|trailer\w*)\b/i;
 
   function comingItems() {
     if (!state.data) return [];
@@ -465,8 +471,9 @@
     const list = [];
     state.data.items.forEach((it) => {
       if (it.kind === "deal" || state.deleted.has(it.id) || state.muted.has(it.source)) return;
-      if (!RELEASE_WORD_RE.test(it.title || "")) return;
-      const d = parseReleaseDate(it.title);
+      const title = it.title || "";
+      if (!RELEASE_WORD_RE.test(title) || NOT_RELEASE_RE.test(title)) return;
+      const d = parseReleaseDate(title);
       if (d) list.push({ item: it, ts: d.ts, label: d.label });
     });
     list.sort((a, b) => a.ts - b.ts);
@@ -1367,15 +1374,12 @@
     state.deleted.delete(h.item.id);
     if (h.wasRead) state.read.add(h.item.id);
     if (h.wasSaved && !state.saved.some((s) => s.id === h.item.id)) state.saved.unshift(h.wasSaved);
-    const list = h.dataItems || state.data.items;
+    // Put the story back at the exact feed slot it came from, so ties in
+    // time and source order do not move it to the end of the feed.
+    const list = state.data.items;
     if (list && !list.some((it) => it.id === h.item.id)) {
-      if (h.dataIdx >= 0 && h.dataIdx <= list.length) list.splice(h.dataIdx, 0, h.item);
-      else list.push(h.item);
-    }
-    if (list !== state.data.items) {
-      if (!state.data.items.some((it) => it.id === h.item.id)) state.data.items.push(h.item);
-      // Keep the newest-first order the feed was built with.
-      state.data.items.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+      const at = h.dataIdx >= 0 ? Math.min(h.dataIdx, list.length) : list.length;
+      list.splice(at, 0, h.item);
     }
     saveStore();
     saveSavedLocal();
