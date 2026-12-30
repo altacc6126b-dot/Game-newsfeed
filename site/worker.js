@@ -158,6 +158,29 @@ async function readImageEdge(key) {
     return { type, buf };
   } catch { return null; }
 }
+// An image found inside a story page (for example og:image for a feed item
+// with no picture) must be allowed on every Worker copy, not only the one that
+// fetched the article. A tiny edge marker shares that permission.
+function allowedImageKey(u) {
+  return "https://daily-game-feed.internal/allowed/" + hashId(u);
+}
+function rememberAllowedImage(ctx, u) {
+  if (!u) return;
+  allowedImages.add(u);
+  if (typeof caches === "undefined" || !caches.default) return;
+  const put = caches.default.put(allowedImageKey(u), new Response("1", { headers: { "Cache-Control": "public, max-age=86400" } })).catch(() => {});
+  if (ctx && ctx.waitUntil) { try { ctx.waitUntil(put); } catch { /* ignore */ } return; }
+  return put;
+}
+async function isAllowedImage(u) {
+  if (allowedImages.has(u)) return true;
+  if (typeof caches === "undefined" || !caches.default) return false;
+  try {
+    const hit = await caches.default.match(allowedImageKey(u));
+    if (hit) { allowedImages.add(u); return true; }
+  } catch { /* ignore */ }
+  return false;
+}
 function writeImageEdge(ctx, key, type, buf, maxAge) {
   if (typeof caches === "undefined" || !caches.default) return;
   const put = caches.default.put(
@@ -980,11 +1003,12 @@ async function handleApi(request, url, ctx) {
       if (edge.content && edge.content.length > (item.content || "").length + 40) item.content = edge.content;
       if (!item.image && edge.image) item.image = edge.image;
       if (edge.full) item.full = true;
-      if (item.image) allowedImages.add(item.image);
+      if (item.image) rememberAllowedImage(ctx, item.image);
       return json({ id: item.id, content: item.content, image: item.image, full: !!item.full, ok: !!(edge.ok || edge.full) });
     }
     let result = { ok: false };
     try { result = await completeArticle(item); } catch { /* keep the teaser */ }
+    if (item.image) rememberAllowedImage(ctx, item.image);
     const payload = { id: item.id, content: item.content, image: item.image, full: !!item.full, ok: !!(result && result.ok) };
     try { await writeArticleEdge(ctx, id, payload); } catch { /* cache is optional */ }
     return json(payload);
@@ -1044,10 +1068,10 @@ async function handleApi(request, url, ctx) {
 
     // A fresh worker may not have the feed in memory yet. Load it first so the
     // image allow-list is filled.
-    if (!allowedImages.has(u)) {
+    if (!(await isAllowedImage(u))) {
       try { await getNews(false); } catch { /* keep the 404 below */ }
     }
-    if (!allowedImages.has(u)) {
+    if (!(await isAllowedImage(u))) {
       return new Response("Not found", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
     }
 
