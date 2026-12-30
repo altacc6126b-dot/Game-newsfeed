@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#ffffff" />
+  <title>Daily Game Feed</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app">
+    <div class="hud" id="hud">
+      <header class="top">
+        <div class="brand">
+          <div class="logo" aria-hidden="true">&#9670;</div>
+          <div>
+            <h1>Daily Game Feed</h1>
+            <p class="sub" id="todayLine">Loading today's stories...</p>
+          </div>
+        </div>
+        <div class="top-actions">
+          <span class="updated" id="updatedAt"></span>
+          <button class="icon-btn" id="infoBtn" type="button" title="How to use and filter info" aria-label="How to use and filter info">?</button>
+          <button class="refresh" id="refreshBtn" type="button" title="Get the newest stories">
+            <span class="refresh-icon" aria-hidden="true">&#8635;</span> Refresh
+          </button>
+        </div>
+      </header>
+      <nav class="tabs" id="tabs" aria-label="Feed sections"></nav>
+    </div>
+
+    <main id="feed" aria-live="polite">
+      <div class="deck-state" id="loadingState">
+        <div class="spinner" aria-hidden="true"></div>
+        <p>Gathering the latest news...</p>
+      </div>
+    </main>
+
+    <div class="info-sheet" id="infoSheet" hidden role="dialog" aria-modal="true" aria-label="How to use and filter info">
+      <div class="info-card" id="infoCard"></div>
+    </div>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

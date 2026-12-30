@@ -1,0 +1,888 @@
+// Daily Game Feed - Cloudflare Worker version of server.js.
+// Serves the static files in /public and the API routes /api/news, /api/article, /api/img.
+
+const FEEDS = [
+  { name: "Gematsu", url: "https://www.gematsu.com/feed", kind: "news", topic: "jrpg" },
+  { name: "RPGamer", url: "https://rpgamer.com/feed/", kind: "news", topic: "jrpg" },
+  { name: "RPG Site", url: "https://www.rpgsite.net/feed", kind: "news", topic: "jrpg" },
+  { name: "RPGFan", url: "https://www.rpgfan.com/feed/", kind: "news", topic: "jrpg" },
+  { name: "Niche Gamer", url: "https://nichegamer.com/feed/", kind: "news", topic: "jrpg" },
+  { name: "Pokemon Database", url: "https://www.pokemondb.net/news/feed", kind: "news", topic: "pokemon" },
+  { name: "Pokemon Blog", url: "https://pokemonblog.com/feed/", kind: "news", topic: "pokemon" },
+  { name: "IGN", url: "https://feeds.feedburner.com/ign/games-all", kind: "news", topic: "trending" },
+  { name: "GameSpot", url: "https://www.gamespot.com/feeds/mashup/", kind: "news", topic: "trending" },
+  { name: "Eurogamer", url: "https://www.eurogamer.net/feed", kind: "news", topic: "trending" },
+  { name: "Steam Deals", url: "https://game-deals.app/rss/discounts/steam", kind: "deal", topic: "deals" },
+  { name: "GOG Deals", url: "https://game-deals.app/rss/discounts/gog", kind: "deal", topic: "deals" },
+  { name: "Free Games", url: "https://game-deals.app/rss/free", kind: "deal", topic: "deals" },
+  { name: "GamerPower Giveaways", url: "https://gamerpower.com/rss/games", kind: "deal", topic: "deals" },
+  { name: "GG.deals Freebies", url: "https://gg.deals/us/news/freebies/feed/", kind: "deal", topic: "deals" }
+];
+
+/* ===== Filtering and grouping rules (same as classify.js) ===== */
+
+const POKEMON_RE = /pok[eé]mon|pikachu|eevee|charizard|mewtwo|lucario|pok[eé]ball|pokemon\b/i;
+
+const SPORTS_RACING_RE = new RegExp(
+  [
+    "\\bfifa\\b", "\\bea sports fc\\b", "\\bea fc ?\\d*\\b", "\\bnba 2k\\b", "\\bmadden\\b",
+    "\\bmlb the show\\b", "\\bnhl ?\\d*\\b", "\\befootball\\b", "\\bpro evolution soccer\\b",
+    "\\bwwe 2k\\b", "\\bufc ?\\d*\\b", "\\bpga tour\\b", "\\bforza\\b", "\\bgran turismo\\b",
+    "\\bf1 ?(\\d{2}|\\d{4})?\\b", "\\bneed for speed\\b", "\\bmario kart\\b", "\\bassetto corsa\\b",
+    "\\biracing\\b", "\\bdirt rally\\b", "\\bwrc\\b", "\\bmotogp\\b", "\\bnascar\\b",
+    "\\btest drive unlimited\\b", "\\bsonic racing\\b", "\\bteam sonic racing\\b", "\\bracing\\b",
+    "\\bkart racer\\b", "\\bsports games?\\b", "\\bfootball games?\\b", "\\bbasketball games?\\b",
+    "\\btennis games?\\b", "\\bgolf games?\\b"
+  ].join("|"),
+  "i"
+);
+
+const WINDS_WAVES_RE = /pok[eé]mon\s+winds|pok[eé]mon\s+waves|\bwinds?\s*(and|&|vs\.?|versus)\s*waves?\b/i;
+
+const SWITCH2_EXCLUSIVE_RE = new RegExp(
+  [
+    "switch\\s*2[\\s-]*(console\\s+)?exclusive",
+    "exclusively\\s+(on|for|to)\\s+(the\\s+)?(nintendo\\s+)?switch\\s*2",
+    "only\\s+(on|for)\\s+(the\\s+)?(nintendo\\s+)?switch\\s*2",
+    "(nintendo\\s+)?switch\\s*2[\\s-]*only",
+    "switch\\s*2\\s+console\\s+exclusive"
+  ].join("|"),
+  "i"
+);
+
+const PLATFORM_WORDS = [
+  [/^(pc|windows|steam|mac|macos|linux)$/i, "pc"],
+  [/^(ps5|playstation 5)$/i, "ps5"],
+  [/^(ps4|playstation 4)$/i, "ps4"],
+  [/^(xbox series( x\|s)?|xsx|xbox series x|series x\|s)$/i, "xbox"],
+  [/^(xbox one)$/i, "xbox"],
+  [/^(switch 2|nintendo switch 2)$/i, "switch2"],
+  [/^(switch|nintendo switch)$/i, "switch1"],
+  [/^(smartphone|mobile|ios|android)$/i, "mobile"],
+  [/^(ps vita|vita|3ds|wii u|wii)$/i, "other"]
+];
+const OTHER_PLAYABLE = new Set(["pc", "ps5", "ps4", "xbox", "switch1", "mobile", "other"]);
+
+function platformSet(categories) {
+  const set = new Set();
+  for (const c of categories || []) {
+    for (const [re, key] of PLATFORM_WORDS) {
+      if (re.test(String(c).trim())) set.add(key);
+    }
+  }
+  return set;
+}
+
+function isWindsOrWaves(text) { return WINDS_WAVES_RE.test(text); }
+
+function isHiddenSwitch2Exclusive(text, categories) {
+  if (isWindsOrWaves(text)) return false;
+  if (SWITCH2_EXCLUSIVE_RE.test(text)) return true;
+  const platforms = platformSet(categories);
+  if (platforms.has("switch2")) {
+    for (const p of platforms) if (OTHER_PLAYABLE.has(p)) return false;
+    return true;
+  }
+  return false;
+}
+
+function isSportsOrRacing(text) { return SPORTS_RACING_RE.test(text); }
+
+const RELEASE_TRAILER_RE = /release date|launch(es|ed|ing)?|releases?\b|out now|delayed|delay\b|postponed|trailer|teaser|announce[sd]?|announcement|premiere|new game|unveil|coming to|arrives|windows?\b.*\d{4}/i;
+const ANIME_JRPG_RE = /jrpg|anime|final fantasy|dragon quest|persona|tales of|atelier|trails|xenoblade|fire emblem|kingdom hearts|nier|danganronpa|genshin|honkai|zenless|arknights|wuthering waves|granblue|fate\/|fate |neptunia|\bys\b|suikoden|legend of heroes|metaphor|unicorn overlord|octopath|bravely default|live.?a.?live|dragon ball|one piece|naruto|jujutsu|demon slayer|gacha|visual novel|anime game|anime.?style/i;
+const TRAILER_RE = /\btrailer\b|\bteaser\b|\bgameplay (reveal|video|footage)\b|\bpremiere\b|\bopening movie\b/i;
+const RELEASE_RE = /release date|launch(es|ed|ing)?\b|releases?\b|out now|delayed|delay\b|postponed|release window|coming (out )?(on|in|to)|arrives\b/i;
+
+function classify(item, feed) {
+  const title = item.title || "";
+  const tags = new Set();
+  if (feed.topic === "deals" || item.kind === "deal") tags.add("deals");
+  if (feed.topic === "pokemon" || POKEMON_RE.test(title)) tags.add("pokemon");
+  if (feed.topic === "jrpg" || ANIME_JRPG_RE.test(title) || POKEMON_RE.test(title)) tags.add("jrpg");
+  if (feed.topic === "trending") tags.add("trending");
+  if (TRAILER_RE.test(title)) tags.add("trailers");
+  if (RELEASE_RE.test(title) || RELEASE_TRAILER_RE.test(title)) tags.add("releases");
+  if (ANIME_JRPG_RE.test(title) && feed.topic === "trending") tags.add("jrpg");
+  if (tags.size === 0) tags.add("trending");
+  return [...tags];
+}
+
+/* ===== Settings ===== */
+
+const CACHE_TTL_MS = 10 * 60 * 1000;
+const NEWS_WINDOW_H = 72;
+const DEAL_WINDOW_H = 168;
+const MAX_PER_FEED = 14;
+const MAX_ITEMS = 120;
+const MAX_CONTENT_CHARS = 12000;
+
+const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+
+let memCache = { time: 0, data: null };
+const articleCache = new Map(); // link -> { content, image }
+const imageCache = new Map(); // url -> { type, buf }
+const IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+let imageCacheBytes = 0;
+let allowedImages = new Set();
+
+/* ===== Feed parsing (same as server.js) ===== */
+
+function decodeEntities(s) {
+  if (!s) return "";
+  const named = {
+    amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ",
+    ndash: "-", mdash: "-", lsquo: "'", rsquo: "'", ldquo: '"', rdquo: '"',
+    hellip: "...", copy: "(c)", reg: "(R)", trade: "TM", eacute: "e", egrave: "e",
+    aacute: "a", iacute: "i", oacute: "o", uacute: "u", ntilde: "n", ccedil: "c",
+    Eacute: "E", Egrave: "E", Aacute: "A", Oacute: "O", Uacute: "U"
+  };
+  return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]*);/gi, (m, code) => {
+    if (code[0] === "#") {
+      const n = code[1].toLowerCase() === "x" ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10);
+      if (Number.isFinite(n) && n > 0 && n <= 0x10ffff) {
+        try { return String.fromCodePoint(n); } catch { return " "; }
+      }
+      return "";
+    }
+    if (Object.prototype.hasOwnProperty.call(named, code)) return named[code];
+    if (Object.prototype.hasOwnProperty.call(named, code.toLowerCase())) return named[code.toLowerCase()];
+    return m;
+  });
+}
+
+function stripHtml(html) {
+  if (!html) return "";
+  let s = String(html);
+  s = s.replace(/<(script|style|noscript)[^>]*>[\s\S]*?<\/\1>/gi, " ");
+  s = decodeEntities(s);
+  s = s.replace(/<(script|style|noscript)[^>]*>[\s\S]*?<\/\1>/gi, " ");
+  s = s.replace(/<br\s*\/?>/gi, " ");
+  s = s.replace(/<\/(p|div|li|h[1-6]|tr)>/gi, " ");
+  // Tag regex that also handles quoted attributes which contain ">" (e.g. title="Games > X").
+  s = s.replace(/<(?:[^>"']|"[^"]*"|'[^']*')*>/g, " ");
+  s = s.replace(/<[a-zA-Z!/][^>]*$/, " ");
+  s = decodeEntities(s);
+  s = s.replace(/\s+([.,;:!?])/g, "$1");
+  return s.replace(/\s+/g, " ").trim();
+}
+
+function cleanAuthor(s) {
+  let a = stripHtml(s || "");
+  a = a.replace(/https?:\/\/\S+/gi, " ").replace(/\bwww\.\S+/gi, " ");
+  return a.replace(/\s+/g, " ").trim().slice(0, 60).trim();
+}
+
+function unwrapCdata(s) {
+  if (!s) return "";
+  const m = s.match(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/);
+  return m ? m[1] : s;
+}
+
+function tagText(block, tag) {
+  const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, "i");
+  const m = block.match(re);
+  if (!m) return "";
+  return decodeEntities(stripHtml("<x>" + unwrapCdata(m[1]) + "</x>").replace(/^<x>|<\/x>$/g, "")).trim();
+}
+
+function rawTag(block, tag) {
+  const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, "i");
+  const m = block.match(re);
+  return m ? unwrapCdata(m[1]).trim() : "";
+}
+
+function attrOf(tagHtml, name) {
+  const m = tagHtml.match(new RegExp(`${name}\\s*=\\s*["']([^"']+)["']`, "i"));
+  return m ? decodeEntities(m[1]) : "";
+}
+
+function extractImage(block, contentHtml) {
+  const mediaTags = block.match(/<(media:content|media:thumbnail|enclosure|itunes:image)\b[^>]*>/gi) || [];
+  for (const t of mediaTags) {
+    const url = attrOf(t, "url") || attrOf(t, "href");
+    const type = attrOf(t, "type").toLowerCase();
+    const medium = attrOf(t, "medium").toLowerCase();
+    if (!url) continue;
+    if (/\.(jpe?g|png|webp|gif|avif)(\?|$)/i.test(url) || type.startsWith("image/") || medium === "image" || /itunes:image|media:thumbnail/i.test(t)) {
+      return url;
+    }
+  }
+  const html = contentHtml || "";
+  const m = html.match(/<img[^>]+(?:src|data-src)\s*=\s*["']([^"']+)["']/i);
+  return m ? decodeEntities(m[1]) : "";
+}
+
+function parseDate(s) {
+  if (!s) return null;
+  const d = new Date(s.trim());
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+function parseFeed(xml, feed) {
+  let blocks = [];
+  const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+  let m;
+  while ((m = itemRe.exec(xml))) blocks.push(m[1]);
+  if (blocks.length === 0) {
+    const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
+    while ((m = entryRe.exec(xml))) blocks.push(m[1]);
+  }
+  const items = [];
+  for (const block of blocks) {
+    const title = tagText(block, "title") || "Untitled";
+    let link = "";
+    const atomLinks = block.match(/<link\b[^>]*>/gi) || [];
+    for (const l of atomLinks) {
+      const href = attrOf(l, "href");
+      const rel = attrOf(l, "rel");
+      if (href && (!rel || rel === "alternate")) { link = href; break; }
+    }
+    if (!link) {
+      const guid = block.match(/<guid[^>]*isPermaLink\s*=\s*["']true["'][^>]*>([\s\S]*?)<\/guid>/i);
+      if (guid) link = decodeEntities(unwrapCdata(guid[1]).trim());
+    }
+    if (!link) link = tagText(block, "link");
+    if (!link) continue;
+
+    const rawDesc = rawTag(block, "description") || rawTag(block, "summary");
+    const rawContent = rawTag(block, "content:encoded") || rawTag(block, "content");
+    const date = parseDate(tagText(block, "pubDate") || tagText(block, "published") || tagText(block, "updated") || tagText(block, "dc:date"));
+    const categories = [];
+    const catRe = /<category(?:\s[^>]*)?>([\s\S]*?)<\/category>/gi;
+    let cm;
+    while ((cm = catRe.exec(block))) {
+      const val = decodeEntities(unwrapCdata(cm[1])).trim();
+      if (val) categories.push(val);
+      const inner = val.match(/^([^/]+)\/(.+)$/);
+      if (inner) categories.push(inner[2]);
+      const label = cm[0].match(/label\s*=\s*["']([^"']+)["']/i);
+      if (label) categories.push(decodeEntities(label[1]));
+      const term = cm[0].match(/term\s*=\s*["']([^"']+)["']/i);
+      if (term) categories.push(decodeEntities(term[1]));
+    }
+
+    // Drop WordPress shortcodes ([foogallery ...], [caption ...]...[/caption]) and
+    // the boilerplate some feeds add at the end ("Read more", "The post X appeared
+    // first on Y"). Normal words and editorial brackets stay.
+    const SC_RE = /\[\/?(?:foogallery|caption|gallery|embed|video|audio|playlist|spoiler|ngg\w*|su_\w+|tweet|instagram)[^\]]*\]/gi;
+    const trimExcerpt = (s) => s
+      .replace(SC_RE, " ")
+      .replace(/\s*(?:…|\.\.\.)?\s*Continue reading\b[\s\S]*$/i, "")
+      .replace(/\s*(?:…|\.\.\.)?\s*Read more\s*(?:…|\.\.\.)?\s*$/i, "")
+      .replace(/\s*The post .{0,200}? appeared first on .{0,90}\s*$/i, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const descText = trimExcerpt(stripHtml(rawDesc));
+    const contentText = trimExcerpt(stripHtml(rawContent));
+    const fullText = (contentText.length > descText.length ? contentText : descText).slice(0, MAX_CONTENT_CHARS);
+    const teaserSource = descText || contentText;
+    const summary = teaserSource.length > 300 ? teaserSource.slice(0, 300).replace(/\s+\S*$/, "") + "..." : teaserSource;
+    const image = extractImage(block, `${rawContent} ${rawDesc}`);
+
+    items.push({
+      title: decodeEntities(title).replace(/\s+/g, " ").trim(),
+      link: link.trim(),
+      date,
+      summary,
+      content: fullText,
+      image,
+      categories: [...new Set(categories)],
+      author: cleanAuthor(tagText(block, "dc:creator") || tagText(block, "author")),
+      source: feed.name,
+      sourceTopic: feed.topic,
+      kind: feed.kind
+    });
+  }
+  return items;
+}
+
+async function fetchFeed(feed) {
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(feed.url, {
+        headers: {
+          "User-Agent": BROWSER_UA,
+          Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml, */*"
+        },
+        redirect: "follow",
+        signal: AbortSignal.timeout(9000)
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return parseFeed(await res.text(), feed);
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 400));
+    }
+  }
+  throw lastErr;
+}
+
+function normalizeLink(u) {
+  try {
+    const url = new URL(u);
+    url.hash = "";
+    for (const k of [...url.searchParams.keys()]) {
+      if (/^utm_|^(ref|source|fbclid|gclid)$/i.test(k)) url.searchParams.delete(k);
+    }
+    return url.toString();
+  } catch {
+    return u;
+  }
+}
+
+function normalizeTitle(t) {
+  return t.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+const STOP_WORDS = new Set([
+  "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "at", "by", "with", "from", "as", "is", "are",
+  "its", "it", "this", "that", "new", "will", "has", "have", "be", "into", "after", "about", "over", "up",
+  "out", "more", "than", "but", "not"
+]);
+
+function titleTokens(t) {
+  return new Set(
+    normalizeTitle(t).split(" ").filter((w) => w.length > 1 && !STOP_WORDS.has(w) && !/^\d+$/.test(w))
+  );
+}
+
+function isSameStory(aTokens, bTokens) {
+  if (!aTokens || !bTokens) return false;
+  const min = Math.min(aTokens.size, bTokens.size);
+  if (min < 3) return false;
+  let shared = 0;
+  for (const w of aTokens) if (bTokens.has(w)) shared++;
+  return shared / min >= 0.7;
+}
+
+/* ===== Article extraction (same as server.js) ===== */
+
+const JUNK_PARA_RE = /^(advertisement|advert|sponsored|cookie|subscribe|sign up|sign in|log in|newsletter|follow us|share (this|on|it)|related( articles| stories| topics)?\b|read more|click here|comments?\b|leave a reply|we may earn|affiliate|support us|become a (member|patron)|join our|check out our|more from|latest news|trending now|recommended|you might (also )?like|don'?t miss|watch:|listen:|image:|image credit|photo:|via\b)/i;
+
+function extractOgImage(html) {
+  const re = /<meta\b[^>]*>/gi;
+  let m;
+  let fallback = "";
+  while ((m = re.exec(html))) {
+    const tag = m[0];
+    const prop = (attrOf(tag, "property") || attrOf(tag, "name") || "").toLowerCase();
+    const content = attrOf(tag, "content");
+    if (!content) continue;
+    if (prop === "og:image" || prop === "og:image:secure_url" || prop === "twitter:image" || prop === "twitter:image:src") {
+      if (/^https?:\/\//i.test(content)) return content;
+      if (content.startsWith("/")) fallback = fallback || content;
+    }
+  }
+  return fallback;
+}
+
+function paragraphsFromHtml(fragment) {
+  const html = fragment.replace(/<(script|style|noscript|nav|header|footer|aside|form|iframe|svg|figure|button)\b[^>]*>[\s\S]*?<\/\1>/gi, " ");
+  const out = [];
+  const pRe = /<p\b[^>]*>([\s\S]*?)<\/p>/gi;
+  let m;
+  while ((m = pRe.exec(html))) {
+    const inner = m[1];
+    const text = stripHtml(inner);
+    if (text.length < 40) continue;
+    if (JUNK_PARA_RE.test(text)) continue;
+    let anchorChars = 0;
+    const aRe = /<a\b[^>]*>([\s\S]*?)<\/a>/gi;
+    let am;
+    while ((am = aRe.exec(inner))) anchorChars += stripHtml(am[1]).length;
+    if (anchorChars > text.length * 0.6) continue;
+    out.push(text);
+  }
+  return out;
+}
+
+function extractArticle(html) {
+  const ogImage = extractOgImage(html);
+  const body = html;
+  let jsonLdBody = "";
+  const ldRe = /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let lm;
+  while ((lm = ldRe.exec(html))) {
+    const raw = lm[1].trim();
+    if (!/"articleBody"\s*:/.test(raw)) continue;
+    try {
+      const parsed = JSON.parse(raw);
+      const nodes = Array.isArray(parsed) ? parsed : (parsed["@graph"] && Array.isArray(parsed["@graph"]) ? parsed["@graph"] : [parsed]);
+      for (const node of nodes) {
+        if (node && typeof node.articleBody === "string" && node.articleBody.length > jsonLdBody.length) {
+          jsonLdBody = node.articleBody;
+        }
+      }
+    } catch { /* ignore bad JSON-LD */ }
+  }
+
+  let container = "";
+  let bestLen = 0;
+  const containers = [];
+  const artRe = /<article\b[^>]*>([\s\S]*?)<\/article>/gi;
+  let am;
+  while ((am = artRe.exec(html))) containers.push(am[1]);
+  const bodyRe = /<(main|div)\b[^>]*(?:itemprop\s*=\s*["']articleBody["']|class\s*=\s*["'][^"']*(?:entry-content|article-body|article-content|article__body|post-content|story-body|story-content|content-body|entry__content)[^"']*["'])[^>]*>([\s\S]*?)<\/\1>/gi;
+  let bm;
+  while ((bm = bodyRe.exec(html))) containers.push(bm[2]);
+
+  const wholeParas = paragraphsFromHtml(body);
+  for (const c of containers) {
+    const ps = paragraphsFromHtml(c);
+    const len = ps.reduce((n, p) => n + p.length, 0);
+    if (len > bestLen) { bestLen = len; container = ps; }
+  }
+
+  let paragraphs = [];
+  // exact = the text came from the page's own article body (JSON-LD articleBody
+  // or an article container), so it is the whole story even when short.
+  let exact = false;
+  const containerLen = bestLen;
+  if (jsonLdBody.length > Math.max(containerLen, 200)) {
+    paragraphs = jsonLdBody.split(/\n+/).map((s) => s.replace(/\s+/g, " ").trim()).filter((s) => s.length >= 40 && !JUNK_PARA_RE.test(s));
+    exact = true;
+  }
+  if (!paragraphs.length || paragraphs.join(" ").length < containerLen) {
+    if (containerLen >= 200) { paragraphs = container; exact = true; }
+    else { paragraphs = wholeParas; exact = false; }
+  }
+  const sum = (arr) => arr.reduce((n, p) => n + p.length, 0);
+  if (sum(paragraphs) < 250 && sum(wholeParas) > sum(paragraphs)) { paragraphs = wholeParas; exact = false; }
+
+  let text = paragraphs.join("\n\n");
+  if (text.length > MAX_CONTENT_CHARS) {
+    text = text.slice(0, MAX_CONTENT_CHARS);
+    const cut = text.lastIndexOf("\n\n");
+    if (cut > MAX_CONTENT_CHARS * 0.7) text = text.slice(0, cut);
+  }
+  return { content: text, image: ogImage, exact: exact && text.length >= 150 };
+}
+
+async function fetchArticleDetails(link) {
+  const res = await fetch(link, {
+    headers: {
+      "User-Agent": BROWSER_UA,
+      Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9"
+    },
+    redirect: "follow",
+    signal: AbortSignal.timeout(7000)
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const type = res.headers.get("content-type") || "";
+  if (type && !/text\/html|application\/xhtml/i.test(type)) throw new Error("Not a web page");
+  return extractArticle(await res.text());
+}
+
+function cleanMarkdownLine(line) {
+  return line
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/[*_`]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractFromMarkdown(md) {
+  if (!md) return { content: "", image: "" };
+  const marker = md.indexOf("Markdown Content:");
+  const body = marker >= 0 ? md.slice(marker + "Markdown Content:".length) : md;
+  const lines = body.split(/\r?\n/);
+
+  let startIdx = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^#\s+\S/.test(lines[i].trim())) { startIdx = i + 1; break; }
+  }
+
+  const paragraphs = [];
+  let image = "";
+  let stopped = false;
+  for (let i = startIdx; i < lines.length; i++) {
+    if (stopped) break;
+    let line = lines[i].trim();
+    while (line.startsWith(">")) line = line.slice(1).trim();
+    if (!line) continue;
+    if (/^#{1,6}\s*(comments?|related|more from|trending|share|tags?|about the author|leave a (reply|comment)|discussion|recommended|you may also like|upcoming events|what'?s popular|game info|company profile|recent comments)\b/i.test(line)) { stopped = true; continue; }
+    if (/^(Comments?|Related|More from|Trending|Share|Tags|Leave a Reply)\b/i.test(line)) { stopped = true; continue; }
+    const imgMatch = line.match(/!\[[^\]]*\]\((https?:\/\/[^)\s]+)[^)]*\)/);
+    if (imgMatch) { if (!image) image = imgMatch[1]; continue; }
+    if (/^(\*|-)\s+\[/.test(line)) continue;
+    if (/^\[(Video|Image|Embed|Audio)/i.test(line)) continue;
+    if (/^#+\s/.test(line)) continue;
+    if (/^\|/.test(line)) continue;
+    if (/^\d+:\d+/.test(line)) continue;
+    if (/^\[.*\]\(.*\)$/.test(line)) continue;
+    const withoutLinks = line.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").trim();
+    if (/^[A-Z][a-zA-Z .'-]+\s+(\d{1,2}\s+\d{4}|\d{4}-\d{2}-\d{2})/.test(withoutLinks)) continue;
+    const text = cleanMarkdownLine(line);
+    if (text.length < 30) continue;
+    if (/^[A-Z][a-z]{2,9}\.?\s+\d{1,2}(?:,?\s+\d{4})?\s+@\s+\d{1,2}:\d{2}/.test(text)) continue; // event dates like "December 30 @ 5:00 am"
+    if (JUNK_PARA_RE.test(text)) continue;
+    if (/\(https?:\/\//.test(text)) continue;
+    paragraphs.push(text);
+  }
+
+  let content = paragraphs.join("\n\n");
+  if (content.length > MAX_CONTENT_CHARS) {
+    content = content.slice(0, MAX_CONTENT_CHARS);
+    const cut = content.lastIndexOf("\n\n");
+    if (cut > MAX_CONTENT_CHARS * 0.7) content = content.slice(0, cut);
+  }
+  return { content, image };
+}
+
+async function fetchArticleViaReader(link) {
+  const res = await fetch("https://r.jina.ai/" + link, {
+    headers: { "User-Agent": BROWSER_UA, Accept: "text/plain" },
+    signal: AbortSignal.timeout(9000)
+  });
+  if (!res.ok) throw new Error(`Reader HTTP ${res.status}`);
+  return extractFromMarkdown(await res.text());
+}
+
+// Second reader, used when the first one fails (some readers reject Worker IPs).
+async function fetchArticleViaUrlToMarkdown(link) {
+  const res = await fetch("https://urltomarkdown.herokuapp.com/?url=" + encodeURIComponent(link), {
+    headers: { "User-Agent": BROWSER_UA },
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!res.ok) throw new Error(`Markdown HTTP ${res.status}`);
+  return extractFromMarkdown(await res.text());
+}
+
+// Load the page through Google's translate proxy host
+// (www-example-com.translate.goog). That side does a normal web fetch, so
+// sites that block our IP with a challenge page still answer. The target
+// language is English, so English pages come back unchanged.
+function translateProxyUrl(link) {
+  try {
+    const u = new URL(link);
+    if (!/^https?:$/.test(u.protocol) || u.port) return "";
+    const host = u.hostname.replace(/-/g, "--").replace(/\./g, "-");
+    return "https://" + host + ".translate.goog" + u.pathname + (u.search ? u.search + "&" : "?") + "_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en";
+  } catch { return ""; }
+}
+
+async function fetchArticleViaTranslateProxy(link) {
+  const prox = translateProxyUrl(link);
+  if (!prox) throw new Error("No proxy URL");
+  const res = await fetch(prox, {
+    headers: { "User-Agent": BROWSER_UA },
+    redirect: "follow",
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!res.ok) throw new Error(`Proxy HTTP ${res.status}`);
+  const type = res.headers.get("content-type") || "";
+  if (type && !/text\/html|application\/xhtml/i.test(type)) throw new Error("Not a web page");
+  return extractArticle(await res.text());
+}
+
+function absoluteUrl(u, base) {
+  try { return new URL(u, base).toString(); } catch { return u; }
+}
+
+function applyArticle(item, details, fromReader) {
+  if (!details) return;
+  if (details.content && details.content.length > (item.content || "").length + 40) item.content = details.content;
+  if (!item.image && details.image) item.image = absoluteUrl(details.image, item.link);
+  if (item.image) allowedImages.add(item.image);
+  // A reader returns the whole page text, and the page's own article container
+  // holds the whole story. When there is real text (150+ chars), the story is
+  // complete even if it is short. No text means no "full" flag.
+  const readerText = fromReader || details.fromReader;
+  if ((item.content || "").length >= 500 || (readerText && (details.content || "").length >= 150) || details.exact) item.full = true;
+}
+
+async function completeArticleOnce(item) {
+  if (item.full) return { ok: true };
+  const cached = articleCache.get(item.link);
+  if (cached && cached.content) {
+    applyArticle(item, cached);
+    if (item.full) return { ok: true };
+  }
+  let ok = false;
+  // Direct page load first (fast on many sites), then the reader services.
+  try {
+    const details = await fetchArticleDetails(item.link);
+    if (details.content || details.image) {
+      if (articleCache.size > 300) articleCache.clear();
+      articleCache.set(item.link, details);
+      applyArticle(item, details);
+      ok = true;
+    }
+  } catch { /* blocked; try the readers */ }
+  const len = (item.content || "").length;
+  if (!item.full && len < 500) {
+    for (const reader of [fetchArticleViaTranslateProxy, fetchArticleViaReader, fetchArticleViaUrlToMarkdown]) {
+      if (item.full) break;
+      try {
+        const details = await reader(item.link);
+        if (details.content && details.content.length > 0) {
+          if (articleCache.size > 300) articleCache.clear();
+          articleCache.set(item.link, Object.assign({}, details, { fromReader: true }));
+          applyArticle(item, details, true);
+          ok = true;
+          break;
+        }
+        // Reader gave no usable text (for example a video page). Try the next
+        // one; if none works, keep the teaser and the calm note.
+      } catch { /* try the next reader */ }
+    }
+  }
+  if (item.full) ok = true;
+  return { ok };
+}
+
+// Note: never store a Promise in a global here. Workers tie a Promise to the
+// request that made it. If that request ends early (the user reloads or
+// closes the page), the Promise can never finish, and every later request
+// that awaits it fails with a 500 error. Share only plain data (objects,
+// strings, numbers), never Promises.
+async function completeArticle(item) {
+  if (item.full) return { ok: true };
+  return completeArticleOnce(item);
+}
+
+/* ===== Feed build ===== */
+
+function hashId(s) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 ^= c; h1 = Math.imul(h1, 16777619);
+    h2 ^= c; h2 = Math.imul(h2, 2246822519);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0").slice(0, 4);
+}
+
+function buildFeed(allItems) {
+  const now = Date.now();
+  const seenLinks = new Set();
+  const seenTitles = new Set();
+  const kept = [];
+  const keptNewsTokens = [];
+  let hiddenSwitch2 = 0;
+  let hiddenSports = 0;
+
+  allItems.sort((a, b) => (b._ts || 0) - (a._ts || 0));
+  const perFeed = new Map();
+  for (const it of allItems) {
+    const windowH = it.kind === "deal" ? DEAL_WINDOW_H : NEWS_WINDOW_H;
+    if (it._ts && now - it._ts > windowH * 3600 * 1000) continue;
+
+    const text = `${it.title}\n${it.summary}`;
+    if (isSportsOrRacing(text)) { hiddenSports++; continue; }
+    if (isHiddenSwitch2Exclusive(text, it.categories)) { hiddenSwitch2++; continue; }
+
+    const linkKey = normalizeLink(it.link);
+    // Only safe web links go into the feed and into the "Open on" button.
+    if (!/^https?:\/\//i.test(linkKey)) continue;
+    const titleKey = normalizeTitle(it.title);
+    if (seenLinks.has(linkKey) || (titleKey.length > 15 && seenTitles.has(titleKey))) continue;
+
+    let tokens = null;
+    if (it.kind !== "deal") {
+      tokens = titleTokens(it.title);
+      if (keptNewsTokens.some((other) => isSameStory(tokens, other))) continue;
+    }
+
+    const count = perFeed.get(it.source) || 0;
+    if (count >= MAX_PER_FEED) continue;
+
+    seenLinks.add(linkKey);
+    if (titleKey.length > 15) seenTitles.add(titleKey);
+    perFeed.set(it.source, count + 1);
+    if (tokens) keptNewsTokens.push(tokens);
+
+    const tags = classify(it, { topic: it.sourceTopic, kind: it.kind });
+    kept.push({
+      id: hashId(linkKey),
+      title: it.title,
+      link: linkKey,
+      date: it.date,
+      timestamp: it._ts,
+      summary: it.summary,
+      content: it.content || it.summary,
+      full: it.kind === "deal" || (it.content || "").length >= 500,
+      image: it.image,
+      author: it.author,
+      source: it.source,
+      kind: it.kind,
+      tags
+    });
+    if (kept.length >= MAX_ITEMS) break;
+  }
+
+  return { items: kept, hiddenSwitch2, hiddenSports };
+}
+
+async function refresh() {
+  // Each request does its own refresh. Do not share an in-flight Promise
+  // between requests (see the note above completeArticle).
+  const results = await Promise.allSettled(FEEDS.map(fetchFeed));
+  const all = [];
+  const sources = [];
+  results.forEach((r, i) => {
+    const feed = FEEDS[i];
+    if (r.status === "fulfilled") {
+      sources.push({ name: feed.name, count: r.value.length, ok: true });
+      for (const it of r.value) {
+        const ts = it.date ? Date.parse(it.date) : NaN;
+        it._ts = Number.isFinite(ts) ? ts : null;
+        if (!it.date) it.date = new Date().toISOString();
+        all.push(it);
+      }
+    } else {
+      sources.push({ name: feed.name, count: 0, ok: false, error: String(r.reason && r.reason.message || r.reason) });
+    }
+  });
+  const built = buildFeed(all);
+  // If every feed failed or gave nothing, keep the last good feed.
+  if (built.items.length === 0 && memCache.data && memCache.data.items.length) {
+    memCache.time = Date.now() - CACHE_TTL_MS + 60 * 1000; // try again in a minute
+    return memCache.data;
+  }
+  const data = {
+    generatedAt: new Date().toISOString(),
+    items: built.items,
+    hiddenSwitch2: built.hiddenSwitch2,
+    hiddenSports: built.hiddenSports,
+    sources
+  };
+  allowedImages = new Set();
+  for (const it of built.items) if (it.image) allowedImages.add(it.image);
+  memCache = { time: Date.now(), data };
+  return data;
+}
+
+async function getNews(force) {
+  if (!force && memCache.data && Date.now() - memCache.time < CACHE_TTL_MS) return memCache.data;
+  if (!force && typeof caches !== "undefined" && caches.default) {
+    try {
+      const hit = await caches.default.match("https://daily-game-feed.internal/news");
+      if (hit) {
+        const data = await hit.json();
+        if (data && Date.now() - Date.parse(data.generatedAt) < CACHE_TTL_MS) {
+          allowedImages = new Set();
+          for (const it of data.items) if (it.image) allowedImages.add(it.image);
+          memCache = { time: Date.now(), data };
+          return data;
+        }
+      }
+    } catch { /* cache is optional */ }
+  }
+  try {
+    const data = await refresh();
+    if (typeof caches !== "undefined" && caches.default) {
+      try {
+        await caches.default.put(
+          "https://daily-game-feed.internal/news",
+          new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=600" } })
+        );
+      } catch { /* cache is optional */ }
+    }
+    return data;
+  } catch (err) {
+    if (memCache.data) return memCache.data;
+    throw err;
+  }
+}
+
+/* ===== Routes ===== */
+
+function json(obj, status = 200, extra = {}) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...extra }
+  });
+}
+
+async function handleApi(request, url) {
+  if (url.pathname === "/api/news") {
+    try {
+      const data = await getNews(url.searchParams.get("refresh") === "1");
+      return json(data);
+    } catch (err) {
+      return json({ error: String(err && err.message || err) }, 500);
+    }
+  }
+
+  if (url.pathname === "/api/article") {
+    const id = url.searchParams.get("id") || "";
+    let data;
+    try { data = await getNews(false); } catch { return json({ error: "No news" }, 503); }
+    const item = data.items.find((it) => it.id === id);
+    if (!item) return json({ error: "Story not found" }, 404);
+    let result = { ok: false };
+    try { result = await completeArticle(item); } catch { /* keep the teaser */ }
+    return json({ id: item.id, content: item.content, image: item.image, full: !!item.full, ok: !!(result && result.ok) });
+  }
+
+  if (url.pathname === "/api/img") {
+    const u = url.searchParams.get("u") || "";
+    let target = null;
+    try { target = new URL(u); } catch { target = null; }
+    // A fresh worker may not have the feed in memory yet. Load it first so the
+    // image allow-list is filled.
+    if (target && /^https?:$/.test(target.protocol) && !allowedImages.has(u)) {
+      try { await getNews(false); } catch { /* keep the 404 below */ }
+    }
+    if (!target || !/^https?:$/.test(target.protocol) || !allowedImages.has(u)) {
+      return new Response("Not found", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    }
+    const hit = imageCache.get(u);
+    if (hit) {
+      return new Response(hit.buf, { headers: { "Content-Type": hit.type, "Cache-Control": "public, max-age=3600" } });
+    }
+    try {
+      const fetchImage = async (src, referer) => {
+        const r = await fetch(src, {
+          headers: {
+            "User-Agent": BROWSER_UA,
+            Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            ...(referer ? { Referer: referer } : {})
+          },
+          signal: AbortSignal.timeout(9000)
+        });
+        const type = (r.headers.get("content-type") || "").split(";")[0].trim();
+        if (!r.ok || !type.startsWith("image/")) throw new Error("Not an image");
+        const buf = await r.arrayBuffer();
+        if (buf.byteLength === 0 || buf.byteLength > 8 * 1024 * 1024) throw new Error("Bad image size");
+        return { type, buf };
+      };
+      let got;
+      try {
+        got = await fetchImage(u, target.origin + "/");
+      } catch {
+        got = await fetchImage("https://i0.wp.com/" + target.host + target.pathname + target.search, "");
+      }
+      if (imageCacheBytes + got.buf.byteLength > IMAGE_CACHE_MAX_BYTES || imageCache.size > 200) {
+        imageCache.clear();
+        imageCacheBytes = 0;
+      }
+      imageCache.set(u, got);
+      imageCacheBytes += got.buf.byteLength;
+      return new Response(got.buf, { headers: { "Content-Type": got.type, "Cache-Control": "public, max-age=3600" } });
+    } catch {
+      return new Response("Could not load image", { status: 502, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    }
+  }
+
+  return json({ error: "Not found" }, 404);
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/api/")) {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return json({ error: "Method not allowed" }, 405);
+      }
+      return handleApi(request, url);
+    }
+    return env.ASSETS.fetch(request);
+  }
+};
