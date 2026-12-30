@@ -1058,28 +1058,39 @@ async function handleApi(request, url, ctx) {
     // Try wsrv.nl first, then wp.com Photon as a second resize helper, so one
     // outside service cannot slow the feed. If both fail, send the full image.
     if (w) {
-      const tryResize = async (name, src, timeoutMs) => {
-        const r = await fetch(src, {
-          headers: { "User-Agent": BROWSER_UA, Accept: "image/webp,image/*,*/*;q=0.8" },
-          signal: AbortSignal.timeout(timeoutMs)
-        });
-        const type = (r.headers.get("content-type") || "").split(";")[0].trim();
-        if (!r.ok || !isImageType(type)) throw new Error(name + " not an image");
-        const buf = await r.arrayBuffer();
-        if (buf.byteLength === 0 || buf.byteLength > 4 * 1024 * 1024) throw new Error(name + " bad size");
-        return { type, buf };
-      };
-      const sources = [
-        ["wsrv", "https://wsrv.nl/?url=" + encodeURIComponent(u) + "&w=" + w + "&output=webp&q=60&we", 5000],
-        ["photon", "https://i0.wp.com/" + target.host + target.pathname + "?w=" + w + "&quality=60&strip=all", 4500]
-      ];
-      for (const [name, src, timeoutMs] of sources) {
+      const tryResize = async (src, timeoutMs, ctl) => {
+        const timer = setTimeout(() => ctl.abort(), timeoutMs);
         try {
-          const got = await tryResize(name, src, timeoutMs);
-          putImageCache(cacheKey, got.type, got.buf);
-          writeImageEdge(ctx, cacheKey, got.type, got.buf, RESIZED_MAX_AGE);
-          return new Response(got.buf, { headers: { "Content-Type": got.type, "Cache-Control": "public, max-age=" + RESIZED_MAX_AGE + ", immutable" } });
-        } catch { /* try the next resize helper */ }
+          const r = await fetch(src, {
+            headers: { "User-Agent": BROWSER_UA, Accept: "image/webp,image/*,*/*;q=0.8" },
+            signal: ctl.signal
+          });
+          const type = (r.headers.get("content-type") || "").split(";")[0].trim();
+          if (!r.ok || !isImageType(type)) throw new Error("not an image");
+          const buf = await r.arrayBuffer();
+          if (buf.byteLength === 0 || buf.byteLength > 4 * 1024 * 1024) throw new Error("bad size");
+          return { type, buf };
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+      // Start both resize helpers at the same time and keep the first good
+      // answer. One helper can be slow for a while; this keeps the wait short.
+      const ctl1 = new AbortController();
+      const ctl2 = new AbortController();
+      const wsrvUrl = "https://wsrv.nl/?url=" + encodeURIComponent(u) + "&w=" + w + "&output=webp&q=60&we";
+      const photonUrl = "https://i0.wp.com/" + target.host + target.pathname + "?w=" + w + "&quality=60&strip=all";
+      const race = [tryResize(wsrvUrl, 5000, ctl1), tryResize(photonUrl, 4500, ctl2)];
+      race.forEach((p) => { p.catch(() => {}); });
+      let got = null;
+      try {
+        got = await Promise.any(race);
+      } catch { got = null; }
+      try { ctl1.abort(); ctl2.abort(); } catch { /* ignore */ }
+      if (got) {
+        putImageCache(cacheKey, got.type, got.buf);
+        writeImageEdge(ctx, cacheKey, got.type, got.buf, RESIZED_MAX_AGE);
+        return new Response(got.buf, { headers: { "Content-Type": got.type, "Cache-Control": "public, max-age=" + RESIZED_MAX_AGE + ", immutable" } });
       }
     }
     try {
