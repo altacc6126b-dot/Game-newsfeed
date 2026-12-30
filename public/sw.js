@@ -1,7 +1,7 @@
 // Daily Game Feed - small offline helper.
 // The page and its files open without a network. /api/ requests always go to
 // the network and are never cached here, so news and articles stay fresh.
-const CACHE = "dgf-shell-v8";
+const CACHE = "dgf-shell-v9";
 const SHELL = ["/", "/style.css", "/app.js", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", (event) => {

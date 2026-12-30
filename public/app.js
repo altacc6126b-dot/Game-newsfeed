@@ -197,7 +197,7 @@
   // The list for the open tab is kept until the feed, tab, saved set or hidden set changes.
   let itemsCache = null;
   let comingCache = null;
-  function invalidateItems() { itemsCache = null; comingCache = null; }
+  function invalidateItems(keepComing) { itemsCache = null; if (!keepComing) comingCache = null; }
 
   function currentItems() {
     if (!itemsCache) itemsCache = itemsForTab(state.activeTab);
@@ -445,18 +445,23 @@
     return -1;
   }
 
+  // Built once, not on every title (Coming soon runs on every tab draw).
+  const RD_MON = "(January|February|March|April|May|June|July|August|September|October|November|December|Sept|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\\.?";
+  const RD_RE_MD = new RegExp("\\b" + RD_MON + "\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?\\b", "i");
+  const RD_RE_MY = new RegExp("\\b" + RD_MON + "\\s+(\\d{4})\\b", "i");
+  const RD_RE_DMY = new RegExp("\\b(\\d{1,2})\\s+" + RD_MON + "\\s+(\\d{4})\\b", "i");
+
   function parseReleaseDate(title) {
     const s = String(title || "");
-    const MON = "(January|February|March|April|May|June|July|August|September|October|November|December|Sept|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\\.?";
     let month = -1, day = 1, year = 0, m;
-    m = s.match(new RegExp("\\b" + MON + "\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?\\b", "i"));
+    m = s.match(RD_RE_MD);
     if (m) { month = monthIndex(m[1]); day = parseInt(m[2], 10); year = m[3] ? parseInt(m[3], 10) : 0; }
     if (month < 0) {
-      m = s.match(new RegExp("\\b" + MON + "\\s+(\\d{4})\\b", "i"));
+      m = s.match(RD_RE_MY);
       if (m) { month = monthIndex(m[1]); day = 1; year = parseInt(m[2], 10); }
     }
     if (month < 0) {
-      m = s.match(new RegExp("\\b(\\d{1,2})\\s+" + MON + "\\s+(\\d{4})\\b", "i"));
+      m = s.match(RD_RE_DMY);
       if (m) { month = monthIndex(m[2]); day = parseInt(m[1], 10); year = parseInt(m[3], 10); }
     }
     if (month < 0 || day < 1 || day > 31) return null;
@@ -661,6 +666,8 @@
 
   /* ===== Tabs ===== */
 
+  const tabEls = [];
+
   function renderTabs() {
     // Count the stories for every tab in one pass over the feed, so a search
     // keystroke does not walk the list once per tab.
@@ -684,31 +691,44 @@
     }
     counts.saved = state.saved.filter((it) => !state.deleted.has(it.id)).length;
     counts.coming = comingItems().length;
-    tabsEl.textContent = "";
-    TABS.forEach((tab) => {
-      const count = counts[tab.id];
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "tab" + (state.activeTab === tab.id ? " active" : "");
-      btn.setAttribute("aria-pressed", state.activeTab === tab.id ? "true" : "false");
-      const label = document.createElement("span");
-      label.textContent = tab.label;
-      const c = document.createElement("span");
-      c.className = "count";
-      c.textContent = String(count);
-      btn.append(label, c);
-      btn.addEventListener("click", () => {
-        if (state.activeTab === tab.id) return;
-        state.activeTab = tab.id;
-        state.index = 0;
-        state.expanded = false;
-        state.animating = false;
-        enterClass = "";
-        invalidateItems();
-        renderTabs();
-        renderDeck();
+    // Build the buttons once, then only change the numbers and the active
+    // mark. A search keystroke no longer destroys and rebuilds the tab row.
+    if (tabEls.length !== TABS.length) {
+      tabsEl.textContent = "";
+      tabEls.length = 0;
+      TABS.forEach((tab) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tab";
+        const label = document.createElement("span");
+        label.textContent = tab.label;
+        const c = document.createElement("span");
+        c.className = "count";
+        c.textContent = "0";
+        btn.append(label, c);
+        btn._count = c;
+        btn.addEventListener("click", () => {
+          if (state.activeTab === tab.id) return;
+          state.activeTab = tab.id;
+          state.index = 0;
+          state.expanded = false;
+          state.animating = false;
+          enterClass = "";
+          invalidateItems();
+          renderTabs();
+          renderDeck();
+        });
+        tabEls.push(btn);
+        tabsEl.appendChild(btn);
       });
-      tabsEl.appendChild(btn);
+    }
+    TABS.forEach((tab, i) => {
+      const btn = tabEls[i];
+      const on = state.activeTab === tab.id;
+      btn.className = "tab" + (on ? " active" : "");
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+      const txt = String(counts[tab.id]);
+      if (btn._count.textContent !== txt) btn._count.textContent = txt;
     });
     syncHudHeight();
   }
@@ -1041,12 +1061,20 @@
 
   // The full article view is built only when a story is opened. Swiping
   // between stories stays light because the article text is not built.
+  // What the open article sheet shows. If this value did not change, the
+  // sheet is not rebuilt (no flicker, no copied image work).
+  function sheetSig(item) {
+    return (item.content ? item.content.length : 0) + "|" + (item.full ? 1 : 0) + "|" +
+      (item.image || "") + "|" + (state.loadingArticles.has(item.id) ? 1 : 0);
+  }
+
   function ensureSheet(story, item) {
     let sheet = story.querySelector(".sheet");
     if (sheet) return sheet;
     sheet = document.createElement("div");
     sheet.className = "sheet";
     sheet.appendChild(buildSheetInner(item));
+    sheet.dataset.sig = sheetSig(item);
     sheet.addEventListener("click", onSheetClick);
     story.appendChild(sheet);
     return sheet;
@@ -1196,11 +1224,7 @@
       targets.forEach((it) => {
         if (state.loadingArticles.has(it.id) || state.prefetching.has(it.id) || hasFullText(it)) return;
         state.prefetching.add(it.id);
-        fetch("/api/article?id=" + encodeURIComponent(it.id))
-          .then((res) => {
-            if (!res.ok) throw new Error("HTTP " + res.status);
-            return res.json();
-          })
+        fetchArticleData(it.id)
           .then((data) => {
             if (!data || typeof data.content !== "string" || data.content.length <= (it.content || "").length) return;
             it.content = data.content;
@@ -1226,7 +1250,7 @@
           })
           .finally(() => state.prefetching.delete(it.id));
       });
-    }, 500);
+    }, 120);
   }
 
   /* ===== Open and close the full article ===== */
@@ -1246,6 +1270,14 @@
     }
     const hint = story.querySelector(".story-hint");
     if (hint) hint.textContent = "Tap to read again";
+    // Mark the load before the sheet is built, so the first build already
+    // shows the loading note (one build, not two). A request already started by
+    // the background prefetch is shared, not sent again.
+    const needLoad = !hasFullText(item) && !state.loadingArticles.has(item.id) && !state.articleTried.has(item.id);
+    if (needLoad) {
+      state.loadingArticles.add(item.id);
+      state.articleTried.add(item.id);
+    }
     const sheet = ensureSheet(story, item);
     sheetGuardUntil = Date.now() + 420;
     void sheet.offsetHeight; // place it below the screen first, so it slides up
@@ -1256,7 +1288,8 @@
     if (!(history.state && history.state.dgfSheet)) {
       try { history.pushState({ dgfSheet: true }, ""); } catch (e) { /* history is optional */ }
     }
-    loadFullArticle(item);
+    if (needLoad) startArticleWork(item);
+    else loadFullArticle(item);
   }
 
   function collapseStory(useHistory) {
@@ -1275,9 +1308,19 @@
     if (!storyEl || storyEl.dataset.id !== item.id) return;
     const sheet = storyEl.querySelector(".sheet");
     if (!sheet) return;
-    const top = sheet.scrollTop;
-    sheet.replaceChildren(buildSheetInner(item));
-    sheet.scrollTop = top;
+    const sig = sheetSig(item);
+    if (sheet.dataset.sig !== sig) {
+      const top = sheet.scrollTop;
+      const oldHero = sheet.querySelector("img.hero");
+      sheet.replaceChildren(buildSheetInner(item));
+      // Reuse the already decoded photo when it is the same copy.
+      const newHero = sheet.querySelector("img.hero");
+      if (oldHero && newHero && oldHero.getAttribute("src") === newHero.getAttribute("src")) {
+        newHero.replaceWith(oldHero);
+      }
+      sheet.dataset.sig = sig;
+      sheet.scrollTop = top;
+    }
     const media = storyEl.querySelector(".story-media");
     if (item.image && media && !media.querySelector(".photo")) {
       media.appendChild(buildPhoto(item));
@@ -1299,19 +1342,30 @@
     }
   }
 
-  function loadFullArticle(item) {
-    if (hasFullText(item)) return;
-    if (state.loadingArticles.has(item.id) || state.articleTried.has(item.id)) return;
-    state.loadingArticles.add(item.id);
-    state.articleTried.add(item.id);
-    refreshExpanded(item); // show "Loading the full article..."
+  // One request per story, shared by the background prefetch and an open
+  // article. A tap during prefetch waits for the same reply instead of
+  // starting a second download.
+  const articleRequests = new Map();
+  function fetchArticleData(id) {
+    const existing = articleRequests.get(id);
+    if (existing) return existing;
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 12000);
-    fetch("/api/article?id=" + encodeURIComponent(item.id), { cache: "no-store", signal: ctl.signal })
+    const p = fetch("/api/article?id=" + encodeURIComponent(id), { cache: "no-store", signal: ctl.signal })
       .then((res) => {
         if (!res.ok) throw new Error("HTTP " + res.status);
         return res.json();
       })
+      .finally(() => {
+        clearTimeout(timer);
+        articleRequests.delete(id);
+      });
+    articleRequests.set(id, p);
+    return p;
+  }
+
+  function startArticleWork(item) {
+    fetchArticleData(item.id)
       .then((data) => {
         if (data && typeof data.content === "string" && data.content.length > (item.content || "").length) item.content = data.content;
         if (data && data.image) item.image = data.image;
@@ -1338,11 +1392,19 @@
         item.full = false;
       })
       .finally(() => {
-        clearTimeout(timer);
         state.loadingArticles.delete(item.id);
         const live = currentItem();
         if (state.expanded && live && live.id === item.id) refreshExpanded(live);
       });
+  }
+
+  function loadFullArticle(item) {
+    if (hasFullText(item)) return;
+    if (state.loadingArticles.has(item.id) || state.articleTried.has(item.id)) return;
+    state.loadingArticles.add(item.id);
+    state.articleTried.add(item.id);
+    refreshExpanded(item); // show "Loading the full article..."
+    startArticleWork(item);
   }
 
   /* ===== Moving between stories ===== */
@@ -1839,7 +1901,9 @@
       const timer = setTimeout(() => ctl.abort(), 25000);
       let res;
       try {
-        res = await fetch("/api/news" + (force ? "?refresh=1" : ""), { cache: "no-store", signal: ctl.signal });
+        // The page head preloads /api/news, so a normal load reuses that
+        // request. The server already sends Cache-Control: no-store.
+        res = await fetch("/api/news" + (force ? "?refresh=1" : ""), { cache: force ? "no-store" : "default", signal: ctl.signal });
       } finally {
         clearTimeout(timer);
       }
@@ -1975,7 +2039,7 @@
       state.searchOpen = !state.searchOpen;
       if (!state.searchOpen) {
         state.query = "";
-        invalidateItems();
+        invalidateItems(true);
         state.index = 0;
         state.expanded = false;
       }
@@ -1987,7 +2051,7 @@
     searchInput.addEventListener("input", () => {
       state.query = searchInput.value.trim();
       state.searchOpen = true;
-      invalidateItems();
+      invalidateItems(true);
       state.index = 0;
       state.expanded = false;
       renderTabs();
@@ -1998,7 +2062,7 @@
         state.query = "";
         state.searchOpen = false;
         syncSearchUi();
-        invalidateItems();
+        invalidateItems(true);
         state.index = 0;
         state.expanded = false;
         renderTabs();
@@ -2014,7 +2078,7 @@
         state.query = "";
         state.searchOpen = false;
         syncSearchUi();
-        invalidateItems();
+        invalidateItems(true);
         state.index = 0;
         renderTabs();
         renderDeck();

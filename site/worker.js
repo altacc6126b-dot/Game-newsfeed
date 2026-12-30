@@ -164,13 +164,18 @@ async function readImageEdge(key) {
 function allowedImageKey(u) {
   return "https://daily-game-feed.internal/allowed/" + hashId(u);
 }
+const markedImages = new Set();
 async function rememberAllowedImage(ctx, u) {
   if (!u) return;
   allowedImages.add(u);
   if (typeof caches === "undefined" || !caches.default) return;
-  // Write the marker on every call (one tiny cache entry). Wait for it before
-  // the article reply leaves, so the very next image request on any Worker
-  // copy already finds it.
+  // Write the marker the first time this Worker copy sees the image. Wait for
+  // it before the article reply leaves, so the very next image request on any
+  // Worker copy already finds it. Later replies skip the write, which keeps
+  // them fast.
+  if (markedImages.has(u)) return;
+  markedImages.add(u);
+  if (markedImages.size > 4000) markedImages.clear();
   try {
     await caches.default.put(allowedImageKey(u), new Response("1", { headers: { "Cache-Control": "public, max-age=86400" } }));
   } catch { /* the allow-list in memory still works */ }
