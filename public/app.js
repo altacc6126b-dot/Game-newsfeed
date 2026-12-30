@@ -250,7 +250,9 @@
 
   /* ===== Images: small resized copy first ===== */
 
-  function thumbWidth() { return window.innerWidth >= 600 ? 1200 : 800; }
+  // 800 px is sharp on phones (about 2x the card width) and big enough for the
+  // wide layout, while keeping the picture small (often 10-15x less data).
+  function thumbWidth() { return 800; }
 
   function thumbUrl(src) {
     return "/api/img?u=" + encodeURIComponent(src) + "&w=" + thumbWidth();
@@ -298,6 +300,8 @@
   // the same as the summary are not stored; the summary is already there.
   function saveArticleToPhone(item) {
     if (!item || item.kind === "deal" || !hasFullText(item)) return;
+    // A broken value must never stop saving.
+    if (typeof item.content !== "string") return;
     const text = item.content || "";
     if (text.length <= (item.summary || "").length + 20) return;
     articleStore[item.id] = { c: text, f: !!item.full };
@@ -1002,6 +1006,8 @@
   }
 
   function renderDeck() {
+    clearTimeout(prefetchTimer);
+    prefetchTimer = null;
     if (!state.data) {
       updateProgress();
       return;
@@ -1014,8 +1020,6 @@
       return;
     }
     const items = currentItems();
-    clearTimeout(prefetchTimer);
-    prefetchTimer = null;
     feedEl.textContent = "";
     updateProgress();
     if (items.length === 0) {
