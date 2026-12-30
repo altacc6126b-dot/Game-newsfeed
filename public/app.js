@@ -26,6 +26,7 @@
   const SAVED_KEY = "dgf.saved";
   const MUTED_KEY = "dgf.mutedSources";
   const SEEN_KEY = "dgf.lastSeen";
+  const FEED_KEY = "dgf.feedCache";
   const SWIPE_GO = 34;      // how far you must drag to change story (px)
   const SWIPE_FAST = 0.16;  // fast flick speed (px per ms)
   const AXIS_LOCK = 6;      // direction is chosen after this small move (px)
@@ -217,6 +218,48 @@
   // Only web links are safe to put in an anchor. Anything else is shown as plain text.
   function safeLink(url) {
     return typeof url === "string" && /^https?:\/\//i.test(url) ? url : "";
+  }
+
+  // True when the story already has its full article text on the phone.
+  // The news list sends no long text now; it comes from /api/article on open.
+  function hasFullText(item) {
+    return item.kind === "deal" || (!!item.full && typeof item.content === "string" && item.content.trim().length > 0);
+  }
+
+  // Keep the last feed on the phone so the first story shows at once on the
+  // next visit. The fresh feed replaces it as soon as it arrives.
+  function saveFeedCache(data) {
+    try {
+      const light = {
+        generatedAt: data.generatedAt,
+        hiddenSwitch2: data.hiddenSwitch2,
+        hiddenSports: data.hiddenSports,
+        sources: data.sources,
+        items: data.items.map((it) => ({
+          id: it.id, title: it.title, link: it.link, date: it.date, timestamp: it.timestamp,
+          summary: it.summary, content: "", full: !!it.full, image: it.image, author: it.author,
+          source: it.source, kind: it.kind, tags: it.tags
+        }))
+      };
+      localStorage.setItem(FEED_KEY, JSON.stringify(light));
+    } catch (e) { /* storage is full or blocked */ }
+  }
+
+  function restoreFeedCache() {
+    try {
+      const raw = localStorage.getItem(FEED_KEY);
+      if (!raw) return false;
+      const c = JSON.parse(raw);
+      if (!c || !Array.isArray(c.items) || !c.items.length) return false;
+      const gen = Date.parse(c.generatedAt || 0);
+      if (!Number.isFinite(gen) || Date.now() - gen > 12 * 3600 * 1000) return false;
+      c.items = c.items.filter((it) => it && it.id && it.title && !state.deleted.has(it.id));
+      if (!c.items.length) return false;
+      if (!Array.isArray(c.sources)) c.sources = [];
+      state.data = c;
+      invalidateItems();
+      return true;
+    } catch (e) { return false; }
   }
 
   /* ===== Deal shop and price ===== */
@@ -539,6 +582,8 @@
     img.className = "photo";
     img.alt = "";
     img.decoding = "async";
+    img.referrerPolicy = "no-referrer";
+    img.fetchPriority = "high";
     img.src = item.image;
     attachImageFallback(img, item.image);
     return img;
@@ -639,6 +684,7 @@
       img.className = "hero";
       img.alt = "";
       img.decoding = "async";
+      img.referrerPolicy = "no-referrer";
       img.src = item.image;
       attachImageFallback(img, item.image);
       inner.appendChild(img);
@@ -670,9 +716,9 @@
       });
     }
 
-    if (!item.full && item.kind !== "deal") {
+    if (item.kind !== "deal" && !hasFullText(item)) {
       const note = document.createElement("p");
-      if (state.loadingArticles.has(item.id)) {
+      if (state.loadingArticles.has(item.id) || item.full) {
         note.className = "loading-note";
         note.textContent = "Loading the full article...";
       } else {
@@ -1018,7 +1064,8 @@
   }
 
   function loadFullArticle(item) {
-    if (item.full || state.loadingArticles.has(item.id) || state.articleTried.has(item.id)) return;
+    if (hasFullText(item)) return;
+    if (state.loadingArticles.has(item.id) || state.articleTried.has(item.id)) return;
     state.loadingArticles.add(item.id);
     state.articleTried.add(item.id);
     refreshExpanded(item); // show "Loading the full article..."
@@ -1035,7 +1082,7 @@
         // Only real full content hides the calm note. If the article is still
         // short, keep the note and try again the next time the story is opened.
         item.full = !!(data && data.full);
-        if (!item.full) state.articleTried.delete(item.id);
+        if (!hasFullText(item)) state.articleTried.delete(item.id);
         syncLiveItem(item);
         const savedCopy = state.saved.find((s) => s.id === item.id);
         if (savedCopy) {
@@ -1245,7 +1292,7 @@
         hideChip();
         story.classList.remove("dragging");
         state.animating = true;
-        story.style.transition = "transform 0.15s ease-in, opacity 0.15s ease-in";
+        story.style.transition = "transform 0.11s ease-in, opacity 0.11s ease-in";
         story.style.transform = ax === "x"
           ? "translate3d(" + (sign * 110) + "%, 0, 0)"
           : "translate3d(0, " + (sign * 110) + "%, 0)";
@@ -1261,7 +1308,7 @@
             return;
           }
           moveStory(dir);
-        }, 150);
+        }, 110);
       } else if (wasPull && dist >= PULL_GO) {
         resetVisuals();
         suppressClickUntil = Date.now() + 600;
@@ -1471,11 +1518,13 @@
 
   /* ===== Load the feed ===== */
 
-  async function load(force, attempt) {
+  async function load(force, attempt, silent) {
     if (state.loading) return;
     state.loading = true;
-    refreshBtn.disabled = true;
-    refreshBtn.classList.add("spinning");
+    if (!silent) {
+      refreshBtn.disabled = true;
+      refreshBtn.classList.add("spinning");
+    }
     const hadData = !!state.data;
     const prevItem = hadData ? currentItem() : null;
     const wasExpanded = state.expanded;
@@ -1507,8 +1556,12 @@
         const old = new Map(state.data.items.map((it) => [it.id, it]));
         data.items.forEach((it) => {
           const prev = old.get(it.id);
-          if (prev && prev.full && !it.full) { it.content = prev.content; it.full = true; }
-          if (prev && !it.image && prev.image) it.image = prev.image;
+          if (!prev) return;
+          if (!it.image && prev.image) it.image = prev.image;
+          if (prev.content && (!it.content || (prev.full && !it.full))) {
+            it.content = prev.content;
+            it.full = prev.full || it.full;
+          }
         });
       }
 
@@ -1519,6 +1572,7 @@
       data.items = data.items.filter((it) => !state.deleted.has(it.id));
       state.data = data;
       invalidateItems();
+      saveFeedCache(data);
 
       // Count stories that were published since the last visit or the last refresh.
       const seenBefore = state.lastSeen;
@@ -1583,8 +1637,10 @@
       }
     } finally {
       state.loading = false;
-      refreshBtn.disabled = false;
-      refreshBtn.classList.remove("spinning");
+      if (!silent) {
+        refreshBtn.disabled = false;
+        refreshBtn.classList.remove("spinning");
+      }
     }
   }
 
@@ -1700,5 +1756,13 @@
 
   loadStore();
   syncHudHeight();
-  load(false);
+  if (restoreFeedCache()) {
+    // Show the last feed at once, then quietly get the newest stories.
+    updateHeader();
+    renderTabs();
+    renderDeck();
+    load(false, 0, true);
+  } else {
+    load(false);
+  }
 })();

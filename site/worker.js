@@ -120,6 +120,7 @@ const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
 let memCache = { time: 0, data: null };
+let refreshing = false;
 const articleCache = new Map(); // link -> { content, image }
 const imageCache = new Map(); // url -> { type, buf }
 const IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
@@ -761,8 +762,32 @@ async function refresh() {
   return data;
 }
 
-async function getNews(force) {
-  if (!force && memCache.data && Date.now() - memCache.time < CACHE_TTL_MS) return memCache.data;
+// The page does not need the long article text for every story. Send only the
+// list data; the full text loads from /api/article when a story is opened.
+function lightFeed(data) {
+  return {
+    generatedAt: data.generatedAt,
+    hiddenSwitch2: data.hiddenSwitch2,
+    hiddenSports: data.hiddenSports,
+    sources: data.sources,
+    items: data.items.map((it) => Object.assign({}, it, { content: "" }))
+  };
+}
+
+async function getNews(force, ctx) {
+  const now = Date.now();
+  if (!force && memCache.data && now - memCache.time < CACHE_TTL_MS) return memCache.data;
+  // An older cached feed (under 1 hour) is sent at once. It updates in the
+  // background, so the page opens fast and no request waits for the feeds.
+  if (!force && memCache.data && now - memCache.time < 60 * 60 * 1000) {
+    if (ctx && ctx.waitUntil && !refreshing) {
+      refreshing = true;
+      try {
+        ctx.waitUntil(refresh().catch(() => {}).finally(() => { refreshing = false; }));
+      } catch { refreshing = false; }
+    }
+    return memCache.data;
+  }
   if (!force && typeof caches !== "undefined" && caches.default) {
     try {
       const hit = await caches.default.match("https://daily-game-feed.internal/news");
@@ -803,11 +828,11 @@ function json(obj, status = 200, extra = {}) {
   });
 }
 
-async function handleApi(request, url) {
+async function handleApi(request, url, ctx) {
   if (url.pathname === "/api/news") {
     try {
-      const data = await getNews(url.searchParams.get("refresh") === "1");
-      return json(data);
+      const data = await getNews(url.searchParams.get("refresh") === "1", ctx);
+      return json(lightFeed(data));
     } catch (err) {
       return json({ error: String(err && err.message || err) }, 500);
     }
@@ -816,7 +841,7 @@ async function handleApi(request, url) {
   if (url.pathname === "/api/article") {
     const id = url.searchParams.get("id") || "";
     let data;
-    try { data = await getNews(false); } catch { return json({ error: "No news" }, 503); }
+    try { data = await getNews(false, ctx); } catch { return json({ error: "No news" }, 503); }
     const item = data.items.find((it) => it.id === id);
     if (!item) return json({ error: "Story not found" }, 404);
     let result = { ok: false };
@@ -926,13 +951,13 @@ async function runHealthCheck(env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/api/")) {
       if (request.method !== "GET" && request.method !== "HEAD") {
         return json({ error: "Method not allowed" }, 405);
       }
-      return handleApi(request, url);
+      return handleApi(request, url, ctx);
     }
     return env.ASSETS.fetch(request);
   },
