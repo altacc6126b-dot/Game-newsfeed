@@ -115,6 +115,9 @@ const DEAL_WINDOW_H = 168;
 const MAX_PER_FEED = 14;
 const MAX_ITEMS = 120;
 const MAX_CONTENT_CHARS = 12000;
+// Whole /api/article work must finish inside the client 12 s timeout, so a
+// slow chain of reader services can never hang the sheet.
+const ARTICLE_BUDGET_MS = 10500;
 
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
@@ -126,6 +129,25 @@ const imageCache = new Map(); // url -> { type, buf }
 const IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 let imageCacheBytes = 0;
 let allowedImages = new Set();
+
+// Keep the image cache under its byte and entry limits by dropping the oldest
+// entries only, not the whole cache (repeated clears caused re-downloads).
+function putImageCache(key, type, buf) {
+  const size = buf.byteLength || 0;
+  if (imageCache.has(key)) {
+    const old = imageCache.get(key);
+    imageCacheBytes -= (old && old.buf && old.buf.byteLength) || 0;
+    imageCache.delete(key);
+  }
+  imageCache.set(key, { type, buf });
+  imageCacheBytes += size;
+  while ((imageCacheBytes > IMAGE_CACHE_MAX_BYTES || imageCache.size > 300) && imageCache.size > 1) {
+    const firstKey = imageCache.keys().next().value;
+    const old = imageCache.get(firstKey);
+    imageCacheBytes -= (old && old.buf && old.buf.byteLength) || 0;
+    imageCache.delete(firstKey);
+  }
+}
 
 /* ===== Feed parsing (same as server.js) ===== */
 
@@ -461,7 +483,7 @@ function extractArticle(html) {
   return { content: text, image: ogImage, exact: exact && text.length >= 150 };
 }
 
-async function fetchArticleDetails(link) {
+async function fetchArticleDetails(link, timeoutMs = 7000) {
   const res = await fetch(link, {
     headers: {
       "User-Agent": BROWSER_UA,
@@ -469,7 +491,7 @@ async function fetchArticleDetails(link) {
       "Accept-Language": "en-US,en;q=0.9"
     },
     redirect: "follow",
-    signal: AbortSignal.timeout(7000)
+    signal: AbortSignal.timeout(timeoutMs)
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const type = res.headers.get("content-type") || "";
@@ -534,20 +556,20 @@ function extractFromMarkdown(md) {
   return { content, image };
 }
 
-async function fetchArticleViaReader(link) {
+async function fetchArticleViaReader(link, timeoutMs = 9000) {
   const res = await fetch("https://r.jina.ai/" + link, {
     headers: { "User-Agent": BROWSER_UA, Accept: "text/plain" },
-    signal: AbortSignal.timeout(9000)
+    signal: AbortSignal.timeout(timeoutMs)
   });
   if (!res.ok) throw new Error(`Reader HTTP ${res.status}`);
   return extractFromMarkdown(await res.text());
 }
 
 // Second reader, used when the first one fails (some readers reject Worker IPs).
-async function fetchArticleViaUrlToMarkdown(link) {
+async function fetchArticleViaUrlToMarkdown(link, timeoutMs = 8000) {
   const res = await fetch("https://urltomarkdown.herokuapp.com/?url=" + encodeURIComponent(link), {
     headers: { "User-Agent": BROWSER_UA },
-    signal: AbortSignal.timeout(8000)
+    signal: AbortSignal.timeout(timeoutMs)
   });
   if (!res.ok) throw new Error(`Markdown HTTP ${res.status}`);
   return extractFromMarkdown(await res.text());
@@ -566,13 +588,13 @@ function translateProxyUrl(link) {
   } catch { return ""; }
 }
 
-async function fetchArticleViaTranslateProxy(link) {
+async function fetchArticleViaTranslateProxy(link, timeoutMs = 8000) {
   const prox = translateProxyUrl(link);
   if (!prox) throw new Error("No proxy URL");
   const res = await fetch(prox, {
     headers: { "User-Agent": BROWSER_UA },
     redirect: "follow",
-    signal: AbortSignal.timeout(8000)
+    signal: AbortSignal.timeout(timeoutMs)
   });
   if (!res.ok) throw new Error(`Proxy HTTP ${res.status}`);
   const type = res.headers.get("content-type") || "";
@@ -604,22 +626,29 @@ async function completeArticleOnce(item) {
     if (item.full) return { ok: true };
   }
   let ok = false;
+  // Every fetch shares one time budget, so the response arrives before the
+  // page's 12 s timeout even when a reader service is slow.
+  const deadline = Date.now() + ARTICLE_BUDGET_MS;
+  const left = () => deadline - Date.now();
   // Direct page load first (fast on many sites), then the reader services.
-  try {
-    const details = await fetchArticleDetails(item.link);
-    if (details.content || details.image) {
-      if (articleCache.size > 300) articleCache.clear();
-      articleCache.set(item.link, details);
-      applyArticle(item, details);
-      ok = true;
-    }
-  } catch { /* blocked; try the readers */ }
+  if (left() > 700) {
+    try {
+      const details = await fetchArticleDetails(item.link, Math.max(800, Math.min(7000, left())));
+      if (details.content || details.image) {
+        if (articleCache.size > 300) articleCache.clear();
+        articleCache.set(item.link, details);
+        applyArticle(item, details);
+        ok = true;
+      }
+    } catch { /* blocked; try the readers */ }
+  }
   const len = (item.content || "").length;
   if (!item.full && len < 500) {
     for (const reader of [fetchArticleViaTranslateProxy, fetchArticleViaReader, fetchArticleViaUrlToMarkdown]) {
       if (item.full) break;
+      if (left() < 700) break;
       try {
-        const details = await reader(item.link);
+        const details = await reader(item.link, Math.max(800, Math.min(9000, left())));
         if (details.content && details.content.length > 0) {
           if (articleCache.size > 300) articleCache.clear();
           articleCache.set(item.link, Object.assign({}, details, { fromReader: true }));
@@ -759,7 +788,50 @@ async function refresh() {
   allowedImages = new Set();
   for (const it of built.items) if (it.image) allowedImages.add(it.image);
   memCache = { time: Date.now(), data };
+  // Keep the edge copy fresh too, so a new Worker instance answers at once.
+  if (typeof caches !== "undefined" && caches.default) {
+    try {
+      await caches.default.put(
+        FEED_CACHE_KEY,
+        new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=600" } })
+      );
+    } catch { /* cache is optional */ }
+  }
   return data;
+}
+
+const FEED_CACHE_KEY = "https://daily-game-feed.internal/news";
+
+function articleEdgeKey(id) {
+  return "https://daily-game-feed.internal/article/" + encodeURIComponent(id);
+}
+
+// Full articles are cached at the edge by story id, so other Worker instances
+// (and visits after a restart) answer in milliseconds instead of running the
+// reader chain again.
+async function readArticleEdge(id) {
+  if (typeof caches === "undefined" || !caches.default) return null;
+  try {
+    const hit = await caches.default.match(articleEdgeKey(id));
+    if (!hit) return null;
+    const data = await hit.json();
+    if (!data || typeof data.content !== "string") return null;
+    return data;
+  } catch { return null; }
+}
+
+function writeArticleEdge(ctx, id, payload) {
+  if (typeof caches === "undefined" || !caches.default) return;
+  // A full article stays valid for an hour. A teaser-only result (for example
+  // a video page) is kept 10 minutes so a slow reader chain is not repeated on
+  // every open, but a later open still tries again.
+  const maxAge = payload.full ? 3600 : 600;
+  const put = caches.default.put(
+    articleEdgeKey(id),
+    new Response(JSON.stringify(payload), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=" + maxAge } })
+  ).catch(() => {});
+  if (ctx && ctx.waitUntil) { try { ctx.waitUntil(put); } catch { /* ignore */ } return; }
+  return put;
 }
 
 // The page does not need the long article text for every story. Send only the
@@ -774,45 +846,49 @@ function lightFeed(data) {
   };
 }
 
+function startBackgroundRefresh(ctx) {
+  if (!ctx || !ctx.waitUntil || refreshing) return;
+  refreshing = true;
+  try {
+    ctx.waitUntil(refresh().catch(() => {}).finally(() => { refreshing = false; }));
+  } catch { refreshing = false; }
+}
+
+function useFeed(data) {
+  allowedImages = new Set();
+  for (const it of data.items) if (it.image) allowedImages.add(it.image);
+  const age = Math.max(0, Date.now() - Date.parse(data.generatedAt || 0));
+  memCache = { time: Date.now() - age, data };
+  return data;
+}
+
 async function getNews(force, ctx) {
   const now = Date.now();
   if (!force && memCache.data && now - memCache.time < CACHE_TTL_MS) return memCache.data;
   // An older cached feed (under 1 hour) is sent at once. It updates in the
   // background, so the page opens fast and no request waits for the feeds.
   if (!force && memCache.data && now - memCache.time < 60 * 60 * 1000) {
-    if (ctx && ctx.waitUntil && !refreshing) {
-      refreshing = true;
-      try {
-        ctx.waitUntil(refresh().catch(() => {}).finally(() => { refreshing = false; }));
-      } catch { refreshing = false; }
-    }
+    startBackgroundRefresh(ctx);
     return memCache.data;
   }
   if (!force && typeof caches !== "undefined" && caches.default) {
     try {
-      const hit = await caches.default.match("https://daily-game-feed.internal/news");
+      const hit = await caches.default.match(FEED_CACHE_KEY);
       if (hit) {
         const data = await hit.json();
-        if (data && Date.now() - Date.parse(data.generatedAt) < CACHE_TTL_MS) {
-          allowedImages = new Set();
-          for (const it of data.items) if (it.image) allowedImages.add(it.image);
-          memCache = { time: Date.now(), data };
+        const gen = data && Date.parse(data.generatedAt || 0);
+        // Use the edge copy while it is under an hour old. If it passed the
+        // 10 minute TTL, show it at once and refresh in the background.
+        if (data && Array.isArray(data.items) && data.items.length && Number.isFinite(gen) && Date.now() - gen < 60 * 60 * 1000) {
+          useFeed(data);
+          if (Date.now() - gen >= CACHE_TTL_MS) startBackgroundRefresh(ctx);
           return data;
         }
       }
     } catch { /* cache is optional */ }
   }
   try {
-    const data = await refresh();
-    if (typeof caches !== "undefined" && caches.default) {
-      try {
-        await caches.default.put(
-          "https://daily-game-feed.internal/news",
-          new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=600" } })
-        );
-      } catch { /* cache is optional */ }
-    }
-    return data;
+    return await refresh();
   } catch (err) {
     if (memCache.data) return memCache.data;
     throw err;
@@ -840,19 +916,35 @@ async function handleApi(request, url, ctx) {
 
   if (url.pathname === "/api/article") {
     const id = url.searchParams.get("id") || "";
+    if (!id) return json({ error: "Story not found" }, 404);
     let data;
     try { data = await getNews(false, ctx); } catch { return json({ error: "No news" }, 503); }
     const item = data.items.find((it) => it.id === id);
     if (!item) return json({ error: "Story not found" }, 404);
+    // Already complete in this instance: answer at once.
+    if (item.full && item.content) {
+      return json({ id: item.id, content: item.content, image: item.image, full: true, ok: true });
+    }
+    // Another instance may have finished this story already.
+    const edge = await readArticleEdge(id);
+    if (edge) {
+      if (edge.content && edge.content.length > (item.content || "").length + 40) item.content = edge.content;
+      if (!item.image && edge.image) item.image = edge.image;
+      if (edge.full) item.full = true;
+      if (item.image) allowedImages.add(item.image);
+      return json({ id: item.id, content: item.content, image: item.image, full: !!item.full, ok: !!(edge.ok || edge.full) });
+    }
     let result = { ok: false };
     try { result = await completeArticle(item); } catch { /* keep the teaser */ }
-    return json({ id: item.id, content: item.content, image: item.image, full: !!item.full, ok: !!(result && result.ok) });
+    const payload = { id: item.id, content: item.content, image: item.image, full: !!item.full, ok: !!(result && result.ok) };
+    try { await writeArticleEdge(ctx, id, payload); } catch { /* cache is optional */ }
+    return json(payload);
   }
 
   if (url.pathname === "/api/health") {
     // Quick status for uptime checkers: uses the cached feed and never waits for a refresh.
     try {
-      const data = await getNews(false);
+      const data = await getNews(false, ctx);
       const failed = data.sources.filter((s) => !s.ok);
       return json({
         ok: failed.length === 0 && data.items.length > 0,
@@ -883,6 +975,8 @@ async function handleApi(request, url, ctx) {
     const cacheKey = w ? u + "#" + w : u;
     const hit = imageCache.get(cacheKey);
     if (hit) {
+      imageCache.delete(cacheKey);
+      imageCache.set(cacheKey, hit);
       return new Response(hit.buf, { headers: { "Content-Type": hit.type, "Cache-Control": "public, max-age=86400" } });
     }
     // A smaller WebP copy for phones: much less data, same picture. If the
@@ -897,12 +991,7 @@ async function handleApi(request, url, ctx) {
         if (r.ok && type.startsWith("image/")) {
           const buf = await r.arrayBuffer();
           if (buf.byteLength > 0 && buf.byteLength <= 4 * 1024 * 1024) {
-            if (imageCacheBytes + buf.byteLength > IMAGE_CACHE_MAX_BYTES || imageCache.size > 300) {
-              imageCache.clear();
-              imageCacheBytes = 0;
-            }
-            imageCache.set(cacheKey, { type, buf });
-            imageCacheBytes += buf.byteLength;
+            putImageCache(cacheKey, type, buf);
             return new Response(buf, { headers: { "Content-Type": type, "Cache-Control": "public, max-age=86400" } });
           }
         }
@@ -930,12 +1019,7 @@ async function handleApi(request, url, ctx) {
       } catch {
         got = await fetchImage("https://i0.wp.com/" + target.host + target.pathname + target.search, "");
       }
-      if (imageCacheBytes + got.buf.byteLength > IMAGE_CACHE_MAX_BYTES || imageCache.size > 300) {
-        imageCache.clear();
-        imageCacheBytes = 0;
-      }
-      imageCache.set(cacheKey, got);
-      imageCacheBytes += got.buf.byteLength;
+      putImageCache(cacheKey, got.type, got.buf);
       return new Response(got.buf, { headers: { "Content-Type": got.type, "Cache-Control": "public, max-age=3600" } });
     } catch {
       return new Response("Could not load image", { status: 502, headers: { "Content-Type": "text/plain; charset=utf-8" } });

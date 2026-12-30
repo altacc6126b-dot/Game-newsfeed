@@ -162,8 +162,12 @@
   }
 
   function matchesQuery(item) {
-    const q = state.query.toLowerCase();
-    if (!q) return true;
+    if (!state.query) return true;
+    if (state.queryLower === undefined || state.queryCached !== state.query) {
+      state.queryCached = state.query;
+      state.queryLower = state.query.toLowerCase();
+    }
+    const q = state.queryLower;
     return String(item.title || "").toLowerCase().includes(q) || String(item.source || "").toLowerCase().includes(q);
   }
 
@@ -635,23 +639,29 @@
   /* ===== Tabs ===== */
 
   function renderTabs() {
-    tabsEl.textContent = "";
-    // Count the stories for every tab in one pass.
+    // Count the stories for every tab in one pass over the feed, so a search
+    // keystroke does not walk the list once per tab.
     const counts = {};
-    const live = state.data ? state.data.items.filter((it) => !state.deleted.has(it.id) && !state.muted.has(it.source)) : [];
-    TABS.forEach((tab) => {
-      if (tab.id === "saved") {
-        counts[tab.id] = state.saved.filter((it) => !state.deleted.has(it.id)).length;
-        return;
+    for (const tab of TABS) counts[tab.id] = 0;
+    const tagTabs = TABS.filter((t) => t.tags);
+    const hasQuery = !!state.query;
+    if (state.data) {
+      for (const it of state.data.items) {
+        if (state.deleted.has(it.id) || state.muted.has(it.source)) continue;
+        if (hasQuery && !matchesQuery(it)) continue;
+        counts.all += 1;
+        const tags = it.tags || [];
+        if (!tags.length) continue;
+        for (const tab of tagTabs) {
+          for (const t of tab.tags) {
+            if (tags.includes(t)) { counts[tab.id] += 1; break; }
+          }
+        }
       }
-      if (tab.id === "coming") {
-        counts[tab.id] = comingItems().length;
-        return;
-      }
-      let n = 0;
-      for (let i = 0; i < live.length; i++) if (matchesTab(live[i], tab) && matchesQuery(live[i])) n++;
-      counts[tab.id] = n;
-    });
+    }
+    counts.saved = state.saved.filter((it) => !state.deleted.has(it.id)).length;
+    counts.coming = comingItems().length;
+    tabsEl.textContent = "";
     TABS.forEach((tab) => {
       const count = counts[tab.id];
       const btn = document.createElement("button");
