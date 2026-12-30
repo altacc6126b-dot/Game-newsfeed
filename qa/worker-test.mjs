@@ -3,10 +3,15 @@ import worker from "../site/worker.js";
 
 const realFetch = globalThis.fetch;
 const calls = [];
+const hookCalls = [];
 let failFeeds = false;
 globalThis.fetch = async (input, init) => {
   const u = typeof input === "string" ? input : input.url;
   calls.push(u);
+  if (u.startsWith("https://hooks.example.test/")) {
+    hookCalls.push(init && init.body);
+    return new Response("ok", { status: 200 });
+  }
   if (failFeeds && /feed|rss|\/free\b|freebies/.test(u)) throw new Error("simulated feed outage");
   return realFetch(input, init);
 };
@@ -76,6 +81,32 @@ try {
   ok("feed outage keeps last good feed", r.status === 200 && j.items && j.items.length === items.length, "status=" + r.status + " items=" + (j.items ? j.items.length : 0));
 } finally {
   failFeeds = false;
+}
+
+// Health route uses the cached feed and never waits for a refresh.
+const rHealth = await req("/api/health");
+const jHealth = await rHealth.json();
+ok("health 200 ok", rHealth.status === 200 && jHealth.ok === true && Array.isArray(jHealth.sources), "stories=" + jHealth.stories);
+
+// Daily scheduled check: quiet when feeds work, alerts + fails when feeds are down.
+{
+  const beforeHooks = hookCalls.length;
+  await worker.scheduled({}, { ALERT_WEBHOOK_URL: "https://hooks.example.test/alert" });
+  ok("scheduled quiet when feeds work", hookCalls.length === beforeHooks);
+  failFeeds = true;
+  let threw = false;
+  try {
+    await worker.scheduled({}, { ALERT_WEBHOOK_URL: "https://hooks.example.test/alert" });
+  } catch (e) {
+    threw = true;
+  } finally {
+    failFeeds = false;
+  }
+  ok(
+    "scheduled alerts on feed failure",
+    threw && hookCalls.length === beforeHooks + 1 && /Feed failed/.test(String(hookCalls[hookCalls.length - 1])),
+    "hooks=" + (hookCalls.length - beforeHooks)
+  );
 }
 
 // Bad id, bad route, POST

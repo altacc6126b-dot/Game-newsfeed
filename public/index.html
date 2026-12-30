@@ -20,6 +20,10 @@
         </div>
         <div class="top-actions">
           <span class="updated" id="updatedAt"></span>
+          <button class="new-pill" id="newPill" type="button" hidden title="New stories since your last visit. Tap to clear."></button>
+          <button class="icon-btn" id="searchBtn" type="button" title="Search story titles" aria-label="Search story titles">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.6-3.6"></path></svg>
+          </button>
           <button class="icon-btn" id="infoBtn" type="button" title="How to use and filter info" aria-label="How to use and filter info">?</button>
           <button class="refresh" id="refreshBtn" type="button" title="Get the newest stories">
             <span class="refresh-icon" aria-hidden="true">&#8635;</span> Refresh
@@ -27,6 +31,11 @@
         </div>
       </header>
       <nav class="tabs" id="tabs" aria-label="Feed sections"></nav>
+      <div class="search-row" id="searchRow" hidden>
+        <input id="searchInput" type="search" placeholder="Search story titles..." autocomplete="off" enterkeyhint="search" aria-label="Search story titles" />
+        <button class="search-clear" id="searchClear" type="button" aria-label="Clear search">&#10005;</button>
+      </div>
+      <div class="deck-progress" id="deckProgress" aria-hidden="true"><div class="deck-progress-fill" id="progressFill"></div></div>
     </div>
 
     <main id="feed" aria-live="polite">
@@ -42,6 +51,7 @@
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
   </div>
+  <!-- Cloudflare Web Analytics: paste the JS snippet from the Cloudflare dashboard here (see README). -->
   <script src="/app.js"></script>
 </body>
 </html>

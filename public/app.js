@@ -7,7 +7,9 @@
     { id: "pokemon", label: "Pokemon", tags: ["pokemon"] },
     { id: "trending", label: "Trending", tags: ["trending"] },
     { id: "releases", label: "Releases & Trailers", tags: ["releases", "trailers"] },
-    { id: "deals", label: "Deals", tags: ["deals"] }
+    { id: "deals", label: "Deals", tags: ["deals"] },
+    { id: "saved", label: "Saved" },
+    { id: "coming", label: "Coming soon" }
   ];
 
   const TAG_LABEL = {
@@ -21,9 +23,13 @@
 
   const READ_KEY = "dgf.read";
   const DELETED_KEY = "dgf.deleted";
+  const SAVED_KEY = "dgf.saved";
+  const MUTED_KEY = "dgf.mutedSources";
+  const SEEN_KEY = "dgf.lastSeen";
   const SWIPE_GO = 34;      // how far you must drag to change story (px)
   const SWIPE_FAST = 0.16;  // fast flick speed (px per ms)
   const AXIS_LOCK = 6;      // direction is chosen after this small move (px)
+  const PULL_GO = 90;       // how far you must pull down on the first story to refresh (px)
 
   const state = {
     data: null,
@@ -33,6 +39,12 @@
     animating: false,
     read: new Set(),
     deleted: new Set(),
+    saved: [],
+    muted: new Set(),
+    query: "",
+    searchOpen: false,
+    lastSeen: 0,
+    newCount: 0,
     loadingArticles: new Set(),
     articleTried: new Set(),
     loading: false
@@ -56,8 +68,15 @@
   const infoSheet = document.getElementById("infoSheet");
   const infoCard = document.getElementById("infoCard");
   const toastEl = document.getElementById("toast");
+  const newPill = document.getElementById("newPill");
+  const searchBtn = document.getElementById("searchBtn");
+  const searchRow = document.getElementById("searchRow");
+  const searchInput = document.getElementById("searchInput");
+  const searchClear = document.getElementById("searchClear");
+  const deckProgress = document.getElementById("deckProgress");
+  const progressFill = document.getElementById("progressFill");
 
-  /* ===== Saved state (read stories and hidden stories) ===== */
+  /* ===== Saved state (read, hidden, saved, muted sources) ===== */
 
   function loadStore() {
     try {
@@ -68,6 +87,18 @@
       const d = JSON.parse(localStorage.getItem(DELETED_KEY) || "[]");
       if (Array.isArray(d)) d.forEach((id) => state.deleted.add(String(id)));
     } catch (e) { /* no saved hidden list */ }
+    try {
+      const s = JSON.parse(localStorage.getItem(SAVED_KEY) || "[]");
+      if (Array.isArray(s)) state.saved = s.filter((x) => x && x.id && x.title);
+    } catch (e) { /* no saved stories */ }
+    try {
+      const m = JSON.parse(localStorage.getItem(MUTED_KEY) || "[]");
+      if (Array.isArray(m)) m.forEach((name) => state.muted.add(String(name)));
+    } catch (e) { /* no muted sources */ }
+    try {
+      const v = Number(localStorage.getItem(SEEN_KEY) || 0);
+      if (Number.isFinite(v) && v > 0) state.lastSeen = v;
+    } catch (e) { /* no last visit time */ }
   }
 
   function saveStore() {
@@ -75,6 +106,16 @@
       localStorage.setItem(READ_KEY, JSON.stringify([...state.read]));
       localStorage.setItem(DELETED_KEY, JSON.stringify([...state.deleted]));
     } catch (e) { /* storage is full or blocked */ }
+  }
+
+  function saveSavedLocal() {
+    try { localStorage.setItem(SAVED_KEY, JSON.stringify(state.saved)); } catch (e) { /* storage full */ }
+  }
+  function saveMutedLocal() {
+    try { localStorage.setItem(MUTED_KEY, JSON.stringify([...state.muted])); } catch (e) { /* storage blocked */ }
+  }
+  function saveSeenLocal() {
+    try { localStorage.setItem(SEEN_KEY, String(state.lastSeen)); } catch (e) { /* storage blocked */ }
   }
 
   /* ===== Helpers ===== */
@@ -100,15 +141,28 @@
     return tab.tags.some((t) => tags.includes(t));
   }
 
-  function itemsForTab(tabId) {
-    if (!state.data) return [];
-    const tab = TABS.find((t) => t.id === tabId) || TABS[0];
-    return state.data.items.filter((it) => !state.deleted.has(it.id) && matchesTab(it, tab));
+  function matchesQuery(item) {
+    const q = state.query.toLowerCase();
+    if (!q) return true;
+    return String(item.title || "").toLowerCase().includes(q) || String(item.source || "").toLowerCase().includes(q);
   }
 
-  // The list for the open tab is kept until the feed, tab or hidden set changes.
+  function itemsForTab(tabId) {
+    if (tabId === "saved") {
+      return state.saved.filter((it) => !state.deleted.has(it.id) && matchesQuery(it));
+    }
+    if (tabId === "coming") return [];
+    if (!state.data) return [];
+    const tab = TABS.find((t) => t.id === tabId) || TABS[0];
+    return state.data.items.filter((it) =>
+      !state.deleted.has(it.id) && !state.muted.has(it.source) && matchesTab(it, tab) && matchesQuery(it)
+    );
+  }
+
+  // The list for the open tab is kept until the feed, tab, saved set or hidden set changes.
   let itemsCache = null;
-  function invalidateItems() { itemsCache = null; }
+  let comingCache = null;
+  function invalidateItems() { itemsCache = null; comingCache = null; }
 
   function currentItems() {
     if (!itemsCache) itemsCache = itemsForTab(state.activeTab);
@@ -165,16 +219,236 @@
     return typeof url === "string" && /^https?:\/\//i.test(url) ? url : "";
   }
 
+  /* ===== Deal shop and price ===== */
+
+  function shopName(link) {
+    let host = "";
+    try { host = new URL(link).hostname.replace(/^www\./i, "").toLowerCase(); } catch (e) { return ""; }
+    if (/(^|\.)steampowered\.com$|(^|\.)steamgames\.com$|(^|\.)steamcommunity\.com$/.test(host)) return "Steam";
+    if (/(^|\.)gog\.com$/.test(host)) return "GOG";
+    if (/(^|\.)epicgames\.com$/.test(host)) return "Epic Games Store";
+    if (/(^|\.)humblebundle\.com$/.test(host)) return "Humble Bundle";
+    if (/(^|\.)fanatical\.com$/.test(host)) return "Fanatical";
+    if (/(^|\.)greenmangaming\.com$/.test(host)) return "Green Man Gaming";
+    if (/(^|\.)itch\.io$/.test(host)) return "itch.io";
+    if (/(^|\.)xbox\.com$|(^|\.)microsoft\.com$/.test(host)) return "Xbox Store";
+    if (/(^|\.)playstation\.com$/.test(host)) return "PlayStation Store";
+    if (/(^|\.)nintendo\.com$/.test(host)) return "Nintendo eShop";
+    if (/(^|\.)amazon\./.test(host)) return "Amazon";
+    if (/(^|\.)gamerpower\.com$/.test(host)) return "GamerPower";
+    if (/(^|\.)gg\.deals$/.test(host)) return "GG.deals";
+    if (/(^|\.)eneba\.com$/.test(host)) return "Eneba";
+    return host;
+  }
+
+  function priceInfo(item) {
+    const title = String(item.title || "");
+    if (/\[\s*free\s*\]|\bfree\b/i.test(title)) return { discount: "", price: "Free" };
+    let dm = title.match(/(-?\d{1,2})\s*%/);
+    let pm = title.match(/\$\s?\d[\d.,]*/);
+    if (!dm && !pm) {
+      const sum = String(item.summary || "");
+      dm = sum.match(/(-?\d{1,2})\s*%/);
+      pm = sum.match(/\$\s?\d[\d.,]*/);
+    }
+    return {
+      discount: dm ? dm[1] + "%" : "",
+      price: pm ? pm[0].replace(/\s+/g, "") : ""
+    };
+  }
+
+  function dealLine(item) {
+    const p = priceInfo(item);
+    return [shopName(item.link), p.discount, p.price].filter(Boolean).join("  \u00b7  ");
+  }
+
+  /* ===== Coming soon (release dates in story titles) ===== */
+
+  const MONTH_NAMES = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+  function monthIndex(word) {
+    const w = String(word || "").toLowerCase().replace(/\.$/, "");
+    if (w === "sept") return 8;
+    for (let i = 0; i < MONTH_NAMES.length; i++) {
+      if (MONTH_NAMES[i] === w || MONTH_NAMES[i].slice(0, 3) === w) return i;
+    }
+    return -1;
+  }
+
+  function parseReleaseDate(title) {
+    const s = String(title || "");
+    const MON = "(January|February|March|April|May|June|July|August|September|October|November|December|Sept|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\\.?";
+    let month = -1, day = 1, year = 0, m;
+    m = s.match(new RegExp("\\b" + MON + "\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?\\b", "i"));
+    if (m) { month = monthIndex(m[1]); day = parseInt(m[2], 10); year = m[3] ? parseInt(m[3], 10) : 0; }
+    if (month < 0) {
+      m = s.match(new RegExp("\\b" + MON + "\\s+(\\d{4})\\b", "i"));
+      if (m) { month = monthIndex(m[1]); day = 1; year = parseInt(m[2], 10); }
+    }
+    if (month < 0) {
+      m = s.match(new RegExp("\\b(\\d{1,2})\\s+" + MON + "\\s+(\\d{4})\\b", "i"));
+      if (m) { month = monthIndex(m[2]); day = parseInt(m[1], 10); year = parseInt(m[3], 10); }
+    }
+    if (month < 0 || day < 1 || day > 31) return null;
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    if (!year) {
+      year = now.getFullYear();
+      let ts1 = new Date(year, month, day).getTime();
+      if (ts1 < today) ts1 = new Date(year + 1, month, day).getTime();
+      if (ts1 > today + 550 * 86400000) return null;
+      return { ts: ts1, label: new Date(ts1).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) };
+    }
+    const ts = new Date(year, month, day).getTime();
+    if (!Number.isFinite(ts) || ts < today || ts > today + 550 * 86400000) return null;
+    return { ts, label: new Date(ts).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) };
+  }
+
+  // Only titles that talk about a launch or release count. A date in a title
+  // like "event starts Dec. 30" or "reveal on Jan. 5" is not a release date.
+  const RELEASE_WORD_RE = /\b(launch\w*|releas\w*|arriv\w*|drops?|dropping|debut\w*|premiere\w*|available|hits?|starts?|begins?|set for|delayed|comes out|coming out)\b/i;
+
+  function comingItems() {
+    if (!state.data) return [];
+    if (comingCache) return comingCache;
+    const list = [];
+    state.data.items.forEach((it) => {
+      if (it.kind === "deal" || state.deleted.has(it.id) || state.muted.has(it.source)) return;
+      if (!RELEASE_WORD_RE.test(it.title || "")) return;
+      const d = parseReleaseDate(it.title);
+      if (d) list.push({ item: it, ts: d.ts, label: d.label });
+    });
+    list.sort((a, b) => a.ts - b.ts);
+    comingCache = list;
+    return list;
+  }
+
+  /* ===== Saved stories ===== */
+
+  function snapshotOf(item) {
+    return {
+      id: item.id, title: item.title, link: item.link, date: item.date, timestamp: item.timestamp,
+      summary: item.summary, content: item.content, full: !!item.full, image: item.image,
+      author: item.author, source: item.source, kind: item.kind, tags: (item.tags || []).slice()
+    };
+  }
+  function isSaved(id) { return state.saved.some((s) => s.id === id); }
+
+  function updateSaveButtons() {
+    document.querySelectorAll("[data-save-id]").forEach((btn) => {
+      const on = isSaved(btn.getAttribute("data-save-id"));
+      btn.classList.toggle("saved", on);
+      btn.textContent = on ? "\u2605 Saved" : "\u2606 Save";
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+
+  function toggleSave(item) {
+    const i = state.saved.findIndex((s) => s.id === item.id);
+    if (i >= 0) {
+      state.saved.splice(i, 1);
+      toast("Removed from Saved.");
+    } else {
+      state.saved.unshift(snapshotOf(item));
+      toast("Saved. Find it in the Saved tab.");
+    }
+    saveSavedLocal();
+    updateSaveButtons();
+    invalidateItems();
+    if (state.activeTab === "saved") {
+      const items = currentItems();
+      if (state.index >= items.length) state.index = Math.max(0, items.length - 1);
+      state.expanded = false;
+      renderTabs();
+      renderDeck();
+    } else {
+      renderTabs();
+    }
+  }
+
+  function buildSaveBtn(item, cls) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = cls || "save-btn";
+    b.setAttribute("data-save-id", item.id);
+    const on = isSaved(item.id);
+    b.textContent = on ? "\u2605 Saved" : "\u2606 Save";
+    b.title = on ? "Remove from Saved" : "Save this story";
+    b.setAttribute("aria-pressed", on ? "true" : "false");
+    if (on) b.classList.add("saved");
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleSave(item);
+    });
+    return b;
+  }
+
+  /* ===== Trailer search on YouTube ===== */
+
+  function hasTrailer(item) {
+    return item.kind !== "deal" && /trailer|teaser/i.test(item.title || "");
+  }
+  function openTrailer(item) {
+    const href = "https://www.youtube.com/results?search_query=" + encodeURIComponent((item.title || "") + " trailer");
+    try {
+      const a = document.createElement("a");
+      a.href = href;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch (e) {
+      window.open(href, "_blank", "noopener");
+    }
+  }
+
+  /* ===== Header extras: search row, new pill, progress ===== */
+
+  function syncSearchUi() {
+    if (!searchRow || !searchInput) return;
+    searchRow.hidden = !state.searchOpen;
+    if (searchInput.value !== state.query) searchInput.value = state.query;
+    if (searchBtn) searchBtn.classList.toggle("active", state.searchOpen || !!state.query);
+  }
+
+  function updateNewPill() {
+    if (!newPill) return;
+    if (state.newCount > 0) {
+      newPill.hidden = false;
+      newPill.textContent = state.newCount + " new";
+      newPill.title = state.newCount + (state.newCount === 1 ? " new story" : " new stories") + " since your last visit. Tap to clear.";
+    } else {
+      newPill.hidden = true;
+    }
+  }
+
+  function updateProgress() {
+    if (!deckProgress || !progressFill) return;
+    if (state.activeTab === "coming" || !state.data) { deckProgress.hidden = true; return; }
+    deckProgress.hidden = false;
+    const items = currentItems();
+    const pct = items.length ? ((state.index + 1) / items.length) * 100 : 0;
+    progressFill.style.width = Math.max(0.6, Math.min(100, pct)).toFixed(1) + "%";
+  }
+
   /* ===== Tabs ===== */
 
   function renderTabs() {
     tabsEl.textContent = "";
     // Count the stories for every tab in one pass.
     const counts = {};
-    const live = state.data ? state.data.items.filter((it) => !state.deleted.has(it.id)) : [];
+    const live = state.data ? state.data.items.filter((it) => !state.deleted.has(it.id) && !state.muted.has(it.source)) : [];
     TABS.forEach((tab) => {
+      if (tab.id === "saved") {
+        counts[tab.id] = state.saved.filter((it) => !state.deleted.has(it.id)).length;
+        return;
+      }
+      if (tab.id === "coming") {
+        counts[tab.id] = comingItems().length;
+        return;
+      }
       let n = 0;
-      for (let i = 0; i < live.length; i++) if (matchesTab(live[i], tab)) n++;
+      for (let i = 0; i < live.length; i++) if (matchesTab(live[i], tab) && matchesQuery(live[i])) n++;
       counts[tab.id] = n;
     });
     TABS.forEach((tab) => {
@@ -288,6 +562,8 @@
     const left = document.createElement("span");
     const barWhen = item.date ? relTime(item.date) : "";
     left.textContent = (item.source || "Source") + (barWhen ? "  \u2022  " + barWhen : "");
+    const right = document.createElement("span");
+    right.className = "sheet-bar-right";
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "sheet-close";
@@ -296,7 +572,8 @@
       e.stopPropagation();
       collapseStory();
     });
-    bar.append(left, closeBtn);
+    right.append(buildSaveBtn(item, "sheet-save"), closeBtn);
+    bar.append(left, right);
     inner.appendChild(bar);
 
     const h2 = document.createElement("h2");
@@ -395,6 +672,16 @@
     body.className = "story-body";
     body.appendChild(buildTags(item, read));
 
+    if (item.kind === "deal") {
+      const line = dealLine(item);
+      if (line) {
+        const badge = document.createElement("div");
+        badge.className = "deal-badge";
+        badge.textContent = line;
+        body.appendChild(badge);
+      }
+    }
+
     const h2 = document.createElement("h2");
     h2.className = "story-title";
     h2.textContent = item.title || "Untitled";
@@ -422,6 +709,21 @@
 
     story.appendChild(body);
 
+    const actions = document.createElement("div");
+    actions.className = "card-actions";
+    if (hasTrailer(item)) {
+      const tb = document.createElement("button");
+      tb.type = "button";
+      tb.className = "trailer-btn";
+      tb.textContent = "\u25B6 Watch trailer";
+      tb.title = "Find the trailer on YouTube";
+      tb.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openTrailer(item);
+      });
+      actions.appendChild(tb);
+    }
+    actions.appendChild(buildSaveBtn(item, ""));
     const hide = document.createElement("button");
     hide.type = "button";
     hide.className = "hide-btn";
@@ -432,7 +734,8 @@
       e.stopPropagation();
       hideCurrent();
     });
-    story.appendChild(hide);
+    actions.appendChild(hide);
+    story.appendChild(actions);
 
     const chip = document.createElement("div");
     chip.className = "swipe-chip";
@@ -475,15 +778,28 @@
   }
 
   function renderDeck() {
-    if (!state.data) return;
+    if (!state.data) {
+      updateProgress();
+      return;
+    }
+    if (state.activeTab === "coming") {
+      feedEl.textContent = "";
+      state.expanded = false;
+      updateProgress();
+      renderComingList();
+      return;
+    }
     const items = currentItems();
     feedEl.textContent = "";
+    updateProgress();
     if (items.length === 0) {
       state.expanded = false;
       const box = document.createElement("div");
       box.className = "deck-state";
       const p = document.createElement("p");
-      p.textContent = "No stories in this section right now. Check back later or press Refresh.";
+      p.textContent = state.query
+        ? "No stories match \"" + state.query + "\". Clear the search or try another tab."
+        : "No stories in this section right now. Check back later or press Refresh.";
       box.appendChild(p);
       feedEl.appendChild(box);
       return;
@@ -500,6 +816,65 @@
     feedEl.appendChild(story);
     preloadNear(items, state.index);
     if (state.expanded) loadFullArticle(item);
+  }
+
+  function renderComingList() {
+    const wrap = document.createElement("div");
+    wrap.className = "coming-wrap";
+    const inner = document.createElement("div");
+    inner.className = "coming-inner";
+    const list = comingItems();
+    if (list.length === 0) {
+      const p = document.createElement("p");
+      p.className = "coming-note";
+      p.textContent = "No release dates are in today's stories. Check back after a refresh.";
+      inner.appendChild(p);
+    } else {
+      const note = document.createElement("p");
+      note.className = "coming-note";
+      note.textContent = "Release dates found in story titles, soonest first. Tap a story to open it in the All tab.";
+      inner.appendChild(note);
+      list.forEach((row) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "coming-row";
+        const d = document.createElement("span");
+        d.className = "coming-date";
+        d.textContent = row.label;
+        const main = document.createElement("span");
+        main.className = "coming-main";
+        const t = document.createElement("span");
+        t.className = "coming-title";
+        t.textContent = row.item.title || "Untitled";
+        const src = document.createElement("span");
+        src.className = "coming-src";
+        src.textContent = row.item.source || "";
+        main.append(t, src);
+        btn.append(d, main);
+        btn.addEventListener("click", () => openInDeck(row.item));
+        inner.appendChild(btn);
+      });
+    }
+    wrap.appendChild(inner);
+    feedEl.appendChild(wrap);
+  }
+
+  function openInDeck(item) {
+    state.activeTab = "all";
+    state.query = "";
+    syncSearchUi();
+    state.index = 0;
+    state.expanded = false;
+    state.animating = false;
+    enterClass = "";
+    invalidateItems();
+    const items = currentItems();
+    const i = items.findIndex((it) => it.id === item.id);
+    if (i >= 0) state.index = i;
+    renderTabs();
+    renderDeck();
+    if (i >= 0) toast("Showing this story in All.");
+    else toast("This source is turned off. Turn it on in the ? panel.");
   }
 
   // Load and decode the next and previous story images in advance, so a swipe feels instant.
@@ -608,6 +983,13 @@
         item.full = !!(data && data.full);
         if (!item.full) state.articleTried.delete(item.id);
         syncLiveItem(item);
+        const savedCopy = state.saved.find((s) => s.id === item.id);
+        if (savedCopy) {
+          savedCopy.content = item.content;
+          savedCopy.image = item.image;
+          savedCopy.full = item.full;
+          saveSavedLocal();
+        }
       })
       .catch(() => {
         state.articleTried.delete(item.id);
@@ -644,6 +1026,7 @@
 
   function goDir(dir) {
     if (!state.data || state.animating || state.expanded) return;
+    if (state.activeTab === "coming") return;
     moveStory(dir);
   }
 
@@ -656,6 +1039,8 @@
     state.animating = false;
     state.read.delete(item.id);
     state.deleted.add(item.id);
+    state.saved = state.saved.filter((s) => s.id !== item.id);
+    saveSavedLocal();
     if (state.data) state.data.items = state.data.items.filter((it) => it.id !== item.id);
     invalidateItems();
     saveStore();
@@ -683,6 +1068,7 @@
     let t0 = 0;
     let curDir = 0;
     let curInRange = false;
+    let curPull = false;
     let tLock = 0;
     let tLast = 0;
     let chipLabel = "";
@@ -718,6 +1104,7 @@
       dy = 0;
       curDir = 0;
       curInRange = false;
+      curPull = false;
       t0 = performance.now();
       tLock = t0;
       tLast = t0;
@@ -745,9 +1132,12 @@
       const inRange = target >= 0 && target < items.length;
       const primary = axis === "x" ? dx : dy;
       const dist = Math.abs(primary);
-      const movePx = inRange ? primary : primary * 0.35;
+      // Pull down on the first story = pull to refresh (there is no previous story there).
+      const pull = axis === "y" && dir === -1 && !inRange;
+      const movePx = inRange ? primary : pull ? Math.min(primary * 0.45, 80) : primary * 0.35;
       curDir = dir;
       curInRange = inRange;
+      curPull = pull;
 
       if (axis === "x") story.style.transform = "translate3d(" + movePx + "px, 0, 0)";
       else story.style.transform = "translate3d(0, " + movePx + "px, 0)";
@@ -757,13 +1147,15 @@
       if (inRange) {
         if (axis === "x") label = dir > 0 ? "Next \u2192" : "\u2190 Previous";
         else label = dir > 0 ? "Next \u2191" : "\u2193 Previous";
+      } else if (pull) {
+        label = dist >= PULL_GO ? "Release to refresh" : "Pull to refresh";
       } else {
         label = dir > 0 ? "Last story" : "First story";
       }
       // Only touch the page when the chip text or state really changes.
       if (chipLabel !== label) { chip.textContent = label; chipLabel = label; }
       if (!chipShown) { chip.classList.add("show"); chipShown = true; }
-      const ready = inRange && dist >= SWIPE_GO;
+      const ready = pull ? dist >= PULL_GO : (inRange && dist >= SWIPE_GO);
       if (chipReady !== ready) {
         chip.classList.toggle("ready", ready);
         chipReady = ready;
@@ -784,6 +1176,7 @@
       const sign = primary < 0 ? -1 : 1;
       const dir = curDir;
       const inRange = curInRange;
+      const wasPull = curPull;
       const shouldGo = inRange && (dist >= SWIPE_GO || (speed >= SWIPE_FAST && dist >= 10));
 
       suppressClickUntil = Date.now() + 420;
@@ -792,6 +1185,7 @@
       dx = 0;
       dy = 0;
       curDir = 0;
+      curPull = false;
 
       if (shouldGo) {
         hideChip();
@@ -814,9 +1208,16 @@
           }
           moveStory(dir);
         }, 150);
+      } else if (wasPull && dist >= PULL_GO) {
+        resetVisuals();
+        suppressClickUntil = Date.now() + 600;
+        if (!state.loading) {
+          toast("Refreshing...");
+          load(true);
+        }
       } else {
         resetVisuals();
-        if (!inRange && dist >= SWIPE_GO) {
+        if (!inRange && !wasPull && dist >= SWIPE_GO) {
           toast(dir > 0 ? "This is the last story." : "This is the first story.");
         }
       }
@@ -830,6 +1231,7 @@
       pid = null;
       dx = 0;
       dy = 0;
+      curPull = false;
       if (wasDragging) {
         suppressClickUntil = Date.now() + 420;
         resetVisuals();
@@ -902,6 +1304,10 @@
       "A story turns grey after you open it. You can open it again at any time.",
       "Swipe left for the previous story. Swipe right for the next story.",
       "Swipe up for the next story. Swipe down for the previous story.",
+      "On the first story, pull down to refresh the feed.",
+      "Tap \u2606 Save to keep a story in the Saved tab. Saved stories stay on this phone.",
+      "Tap the search button to find stories by title or source.",
+      "Coming soon lists release dates from story titles, soonest first.",
       "Press Hide to remove a story from your feed.",
       "On a keyboard, use the arrow keys. Esc closes an open article."
     ].forEach((t) => {
@@ -936,6 +1342,34 @@
         (bad.length ? ", failed: " + bad.map((s) => s.name).join(", ") + "." : ".");
       if (bad.length) p2.className = "bad";
       infoCard.appendChild(p2);
+
+      const pTap = document.createElement("p");
+      pTap.textContent = "Tap a source to hide or show its stories. Hidden sources stay hidden on this phone.";
+      infoCard.appendChild(pTap);
+
+      const srcList = document.createElement("div");
+      srcList.className = "src-list";
+      d.sources.forEach((s) => {
+        const off = state.muted.has(s.name);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "src-toggle" + (off ? " off" : "") + (s.ok ? "" : " bad");
+        btn.textContent = (off ? "\u2715 " : "\u2713 ") + s.name;
+        btn.title = off ? "Hidden. Tap to show its stories." : "Shown. Tap to hide its stories.";
+        btn.setAttribute("aria-pressed", off ? "false" : "true");
+        btn.addEventListener("click", () => {
+          if (state.muted.has(s.name)) state.muted.delete(s.name); else state.muted.add(s.name);
+          saveMutedLocal();
+          invalidateItems();
+          const nowItems = currentItems();
+          if (state.index >= nowItems.length) state.index = Math.max(0, nowItems.length - 1);
+          renderTabs();
+          renderDeck();
+          renderInfo();
+        });
+        srcList.appendChild(btn);
+      });
+      infoCard.appendChild(srcList);
 
       const p3 = document.createElement("p");
       p3.textContent = "The page checks for new stories every 10 minutes. Press Refresh to check now.";
@@ -1031,6 +1465,21 @@
       state.data = data;
       invalidateItems();
 
+      // Count stories that were published since the last visit or the last refresh.
+      const seenBefore = state.lastSeen;
+      if (seenBefore) {
+        let fresh = 0;
+        for (const it of data.items) {
+          if (it.timestamp && it.timestamp > seenBefore && !state.deleted.has(it.id)) fresh++;
+        }
+        state.newCount = fresh;
+      } else {
+        state.newCount = 0;
+      }
+      state.lastSeen = Date.now();
+      saveSeenLocal();
+      updateNewPill();
+
       // Stay on the same story after a refresh, if it still exists.
       if (prevItem) {
         const items = currentItems();
@@ -1092,7 +1541,71 @@
     if (e.target === infoSheet) closeInfo();
   });
 
+  // A long press on a story image must not open the browser image menu.
+  feedEl.addEventListener("contextmenu", (e) => {
+    if (e.target && e.target.closest && e.target.closest("img.photo, img.hero")) e.preventDefault();
+  });
+
+  if (newPill) {
+    newPill.addEventListener("click", () => {
+      state.newCount = 0;
+      updateNewPill();
+    });
+  }
+
+  if (searchBtn && searchRow && searchInput) {
+    searchBtn.addEventListener("click", () => {
+      state.searchOpen = !state.searchOpen;
+      if (!state.searchOpen) {
+        state.query = "";
+        invalidateItems();
+        state.index = 0;
+        state.expanded = false;
+      }
+      syncSearchUi();
+      syncHudHeight();
+      if (state.searchOpen) setTimeout(() => { try { searchInput.focus(); } catch (e) { /* focus is optional */ } }, 30);
+      else { renderTabs(); renderDeck(); }
+    });
+    searchInput.addEventListener("input", () => {
+      state.query = searchInput.value.trim();
+      state.searchOpen = true;
+      invalidateItems();
+      state.index = 0;
+      state.expanded = false;
+      renderTabs();
+      renderDeck();
+    });
+    if (searchClear) {
+      searchClear.addEventListener("click", () => {
+        state.query = "";
+        state.searchOpen = false;
+        syncSearchUi();
+        invalidateItems();
+        state.index = 0;
+        state.expanded = false;
+        renderTabs();
+        renderDeck();
+        syncHudHeight();
+      });
+    }
+  }
+
   document.addEventListener("keydown", (e) => {
+    if (e.target && e.target.tagName === "INPUT") {
+      if (e.key === "Escape") {
+        state.query = "";
+        state.searchOpen = false;
+        syncSearchUi();
+        invalidateItems();
+        state.index = 0;
+        renderTabs();
+        renderDeck();
+        syncHudHeight();
+        if (e.target.blur) e.target.blur();
+      }
+      return;
+    }
     if (e.key === "Escape") {
       if (!infoSheet.hidden) closeInfo();
       else if (state.expanded) collapseStory();
@@ -1115,7 +1628,13 @@
     try { new ResizeObserver(syncHudHeight).observe(hudEl); } catch (e) { /* not needed */ }
   }
 
-  setInterval(() => load(false), 10 * 60 * 1000);
+  // Auto-refresh only while the page is visible. This saves battery and data.
+  setInterval(() => { if (document.visibilityState !== "hidden") load(false); }, 10 * 60 * 1000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible" || !state.data) return;
+    const age = Date.now() - Date.parse(state.data.generatedAt || 0);
+    if (age > 10 * 60 * 1000) load(false);
+  });
   setInterval(updateHeader, 60 * 1000);
 
   // A reload while an article or the info panel was open leaves its history

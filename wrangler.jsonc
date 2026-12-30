@@ -7,5 +7,10 @@
   "assets": {
     "directory": "./public",
     "binding": "ASSETS"
+  },
+  // Daily health check at 06:00 UTC. It sends a message to ALERT_WEBHOOK_URL
+  // (optional Worker secret) when a feed fails or the feed is nearly empty.
+  "triggers": {
+    "crons": ["0 6 * * *"]
   }
 }

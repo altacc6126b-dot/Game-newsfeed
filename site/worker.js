@@ -719,6 +719,8 @@ function buildFeed(allItems) {
   return { items: kept, hiddenSwitch2, hiddenSports };
 }
 
+let lastSources = [];
+
 async function refresh() {
   // Each request does its own refresh. Do not share an in-flight Promise
   // between requests (see the note above completeArticle).
@@ -739,6 +741,7 @@ async function refresh() {
       sources.push({ name: feed.name, count: 0, ok: false, error: String(r.reason && r.reason.message || r.reason) });
     }
   });
+  lastSources = sources;
   const built = buildFeed(all);
   // If every feed failed or gave nothing, keep the last good feed.
   if (built.items.length === 0 && memCache.data && memCache.data.items.length) {
@@ -821,6 +824,23 @@ async function handleApi(request, url) {
     return json({ id: item.id, content: item.content, image: item.image, full: !!item.full, ok: !!(result && result.ok) });
   }
 
+  if (url.pathname === "/api/health") {
+    // Quick status for uptime checkers: uses the cached feed and never waits for a refresh.
+    try {
+      const data = await getNews(false);
+      const failed = data.sources.filter((s) => !s.ok);
+      return json({
+        ok: failed.length === 0 && data.items.length > 0,
+        generatedAt: data.generatedAt,
+        stories: data.items.length,
+        sources: data.sources.map((s) => ({ name: s.name, ok: s.ok, count: s.count })),
+        failed: failed.map((s) => s.name)
+      }, failed.length === 0 && data.items.length > 0 ? 200 : 503);
+    } catch (err) {
+      return json({ ok: false, error: String(err && err.message || err) }, 503);
+    }
+  }
+
   if (url.pathname === "/api/img") {
     const u = url.searchParams.get("u") || "";
     let target = null;
@@ -874,6 +894,37 @@ async function handleApi(request, url) {
   return json({ error: "Not found" }, 404);
 }
 
+// ===== Daily health check (Cloudflare cron trigger, see wrangler.jsonc) =====
+// Reads every feed fresh. If a feed fails or the feed is nearly empty, it sends
+// one short message to ALERT_WEBHOOK_URL (a Discord or Slack webhook URL, set as
+// a Worker secret). Without that secret, the check only runs and logs.
+async function runHealthCheck(env) {
+  const problems = [];
+  const data = await refresh();
+  const sources = lastSources.length ? lastSources : data.sources;
+  const failed = sources.filter((s) => !s.ok);
+  if (failed.length) {
+    problems.push("Feed failed: " + failed.map((s) => s.name + " (" + (s.error || "error") + ")").join(", "));
+  }
+  if (data.items.length < 10) {
+    problems.push("Only " + data.items.length + " stories in the feed");
+  }
+  const result = { at: new Date().toISOString(), stories: data.items.length, failed: failed.map((s) => s.name), problems };
+  const hook = env && env.ALERT_WEBHOOK_URL;
+  if (problems.length && hook) {
+    const msg = "Daily Game Feed health check: " + problems.join(" | ");
+    try {
+      await fetch(hook, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: msg, text: msg }),
+        signal: AbortSignal.timeout(8000)
+      });
+    } catch { /* the alert itself must never crash the check */ }
+  }
+  return result;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -884,5 +935,13 @@ export default {
       return handleApi(request, url);
     }
     return env.ASSETS.fetch(request);
+  },
+  async scheduled(event, env) {
+    const result = await runHealthCheck(env);
+    console.log("health check", JSON.stringify(result));
+    if (result.problems.length) {
+      // Fail the cron run in the dashboard when something is wrong, so it is visible.
+      throw new Error(result.problems.join(" | "));
+    }
   }
 };
