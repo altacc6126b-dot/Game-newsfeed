@@ -358,7 +358,7 @@ function extractArticle(html) {
   let bm;
   while ((bm = bodyRe.exec(html))) containers.push(bm[2]);
 
-  const wholeParas = paragraphsFromHtml(body);
+  let wholeParas = null;
   for (const c of containers) {
     const ps = paragraphsFromHtml(c);
     const len = ps.reduce((n, p) => n + p.length, 0);
@@ -376,12 +376,13 @@ function extractArticle(html) {
   }
   if (!paragraphs.length || paragraphs.join(" ").length < containerLen) {
     if (containerLen >= 200) { paragraphs = container; exact = true; }
-    else { paragraphs = wholeParas; exact = false; }
+    else { wholeParas = wholeParas || paragraphsFromHtml(body); paragraphs = wholeParas; exact = false; }
   }
   // If the container gave very little, look at the whole page.
   if (paragraphs.reduce((n, p) => n + p.length, 0) < 250) {
-    const allLen = wholeParas.reduce((n, p) => n + p.length, 0);
-    if (allLen > paragraphs.reduce((n, p) => n + p.length, 0)) { paragraphs = wholeParas; exact = false; }
+    const all = wholeParas || paragraphsFromHtml(body);
+    wholeParas = all;
+    if (all.reduce((n, p) => n + p.length, 0) > paragraphs.reduce((n, p) => n + p.length, 0)) { paragraphs = all; exact = false; }
   }
 
   let text = paragraphs.join("\n\n");
@@ -573,6 +574,18 @@ async function enrichItem(item) {
   }
 }
 
+const ARTICLE_BUDGET_MS = 10500;
+
+function withBudget(fn, ms) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("budget")), Math.max(1, ms));
+  });
+  return Promise.race([fn(), timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 // Called when a card is opened and its text is still a short teaser.
 // Returns { ok } where ok means the reader service gave an answer.
 async function completeArticle(item) {
@@ -584,9 +597,13 @@ async function completeArticle(item) {
       if (item.full) return { ok: true };
     }
   }
+  const deadline = Date.now() + ARTICLE_BUDGET_MS;
+  const left = () => deadline - Date.now();
   for (const reader of [fetchArticleViaTranslateProxy, fetchArticleViaReader, fetchArticleViaUrlToMarkdown]) {
+    if (item.full) break;
+    if (left() < 700) break;
     try {
-      const details = await reader(item.link);
+      const details = await withBudget(() => reader(item.link), left());
       if (details.content && details.content.length > 0) {
         trimArticleCache();
         articleCache.set(item.link, Object.assign({}, details, { fromReader: true }));
@@ -711,6 +728,11 @@ async function refresh() {
       inflight = null;
       return cache.data;
     }
+    // Never cache or return an empty feed when there is no previous one.
+    if (built.items.length === 0) {
+      inflight = null;
+      throw new Error("No stories available");
+    }
     const data = {
       generatedAt: new Date().toISOString(),
       items: built.items,
@@ -737,6 +759,12 @@ async function refresh() {
 
 async function getNews(force) {
   if (!force && cache.data && Date.now() - cache.time < CACHE_TTL_MS) return cache.data;
+  // An older cached feed (under 1 hour) is sent at once and refreshed in the
+  // background, so a visitor never waits for all the feeds to load.
+  if (!force && cache.data && Date.now() - cache.time < 60 * 60 * 1000) {
+    refresh().catch(() => {});
+    return cache.data;
+  }
   return refresh();
 }
 
@@ -848,6 +876,27 @@ const server = http.createServer(async (req, res) => {
       } catch {
         res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
         res.end("Could not load image");
+      }
+      return;
+    }
+
+    if (url.pathname === "/api/health") {
+      try {
+        const data = await getNews(false);
+        const failed = (data.sources || []).filter((s) => !s.ok);
+        const ok = failed.length === 0 && (data.items || []).length > 0;
+        res.writeHead(ok ? 200 : 503, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({
+          ok,
+          generatedAt: data.generatedAt,
+          stories: (data.items || []).length,
+          sources: (data.sources || []).map((s) => ({ name: s.name, ok: s.ok, count: s.count })),
+          failed: failed.map((s) => s.name),
+          client: {}
+        }));
+      } catch (err) {
+        res.writeHead(503, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ ok: false, error: String(err && err.message || err) }));
       }
       return;
     }

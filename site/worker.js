@@ -539,7 +539,7 @@ function extractArticle(html) {
   let bm;
   while ((bm = bodyRe.exec(html))) containers.push(bm[2]);
 
-  const wholeParas = paragraphsFromHtml(body);
+  let wholeParas = null;
   for (const c of containers) {
     const ps = paragraphsFromHtml(c);
     const len = ps.reduce((n, p) => n + p.length, 0);
@@ -557,10 +557,14 @@ function extractArticle(html) {
   }
   if (!paragraphs.length || paragraphs.join(" ").length < containerLen) {
     if (containerLen >= 200) { paragraphs = container; exact = true; }
-    else { paragraphs = wholeParas; exact = false; }
+    else { wholeParas = wholeParas || paragraphsFromHtml(body); paragraphs = wholeParas; exact = false; }
   }
   const sum = (arr) => arr.reduce((n, p) => n + p.length, 0);
-  if (sum(paragraphs) < 250 && sum(wholeParas) > sum(paragraphs)) { paragraphs = wholeParas; exact = false; }
+  if (sum(paragraphs) < 250) {
+    const all = wholeParas || paragraphsFromHtml(body);
+    wholeParas = all;
+    if (sum(all) > sum(paragraphs)) { paragraphs = all; exact = false; }
+  }
 
   let text = paragraphs.join("\n\n");
   if (text.length > MAX_CONTENT_CHARS) {
@@ -866,6 +870,10 @@ async function refresh(ctx) {
   if (built.items.length === 0 && memCache.data && memCache.data.items.length) {
     memCache.time = Date.now() - CACHE_TTL_MS + 60 * 1000; // try again in a minute
     return memCache.data;
+  }
+  // Never cache or return an empty feed when there is no previous one.
+  if (built.items.length === 0) {
+    throw new Error("No stories available");
   }
   const data = {
     generatedAt: new Date().toISOString(),
