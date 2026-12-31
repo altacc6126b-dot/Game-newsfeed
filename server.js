@@ -822,6 +822,23 @@ const server = http.createServer(async (req, res) => {
       const u = url.searchParams.get("u") || "";
       let target = null;
       try { target = new URL(u); } catch { target = null; }
+      if (!allowedImages.has(u)) {
+        // A story without a feed picture can get one from its article page.
+        // The page sends the story id with the image request, so allow it when
+        // the picture comes from the same site as the story link.
+        const sid = url.searchParams.get("id") || "";
+        if (sid && cache.data) {
+          const story = (cache.data.items || []).find((it) => it.id === sid);
+          if (story && /^https?:\/\//i.test(story.link)) {
+            try {
+              const base = (h) => h.toLowerCase().replace(/^www\./, "").split(".").slice(-2).join(".");
+              const sh = base(new URL(story.link).hostname);
+              const ih = base(new URL(u).hostname);
+              if (sh && ih && sh === ih) allowedImages.add(u);
+            } catch { /* keep the 404 below */ }
+          }
+        }
+      }
       if (!target || !/^https?:$/.test(target.protocol) || !allowedImages.has(u)) {
         res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
         res.end("Not found");
