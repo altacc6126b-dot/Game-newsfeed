@@ -1387,7 +1387,8 @@ async function getNews(feedId, force, ctx) {
   if (!force && fs.memCache.data && now - fs.memCache.time < CACHE_TTL_MS) return fs.memCache.data;
   // An older cached feed (under 1 hour) is sent at once. It updates in the
   // background, so the page opens fast and no request waits for the feeds.
-  if (!force && fs.memCache.data && now - fs.memCache.time < 60 * 60 * 1000) {
+  // A partial feed is never sent stale: wait for the retry instead.
+  if (!force && fs.memCache.data && now - fs.memCache.time < 60 * 60 * 1000 && !fs.memCache.data.partial) {
     startBackgroundRefresh(feedId, ctx);
     return fs.memCache.data;
   }
@@ -1397,11 +1398,13 @@ async function getNews(feedId, force, ctx) {
       if (hit) {
         const data = await hit.json();
         const gen = data && Date.parse(data.generatedAt || 0);
-        // Use the edge copy while it is under an hour old. If it passed the
-        // 10 minute TTL, show it at once and refresh in the background.
-        if (data && Array.isArray(data.items) && data.items.length && Number.isFinite(gen) && Date.now() - gen < 60 * 60 * 1000) {
+        // Use the edge copy while it is under an hour old (2 minutes for a
+        // partial feed). If it passed the 10 minute TTL, show it at once and
+        // refresh in the background.
+        const maxAge = data && data.partial ? 2 * 60 * 1000 : 60 * 60 * 1000;
+        if (data && Array.isArray(data.items) && data.items.length && Number.isFinite(gen) && Date.now() - gen < maxAge) {
           useFeed(feedId, data);
-          if (Date.now() - gen >= CACHE_TTL_MS) startBackgroundRefresh(feedId, ctx);
+          if (Date.now() - gen >= CACHE_TTL_MS && !data.partial) startBackgroundRefresh(feedId, ctx);
           return data;
         }
       }

@@ -1195,8 +1195,9 @@ async function getNews(feedId, force) {
   const fs = feedsState[feedId];
   if (!force && fs.cache.data && Date.now() - fs.cache.time < CACHE_TTL_MS) return fs.cache.data;
   // An older cached feed (under 1 hour) is sent at once and refreshed in the
-  // background, so a visitor never waits for all the feeds to load.
-  if (!force && fs.cache.data && Date.now() - fs.cache.time < 60 * 60 * 1000) {
+  // background, so a visitor never waits for all the feeds to load. A partial
+  // feed is never sent stale: wait for the retry instead.
+  if (!force && fs.cache.data && Date.now() - fs.cache.time < 60 * 60 * 1000 && !fs.cache.data.partial) {
     refresh(feedId).catch(() => {});
     return fs.cache.data;
   }
