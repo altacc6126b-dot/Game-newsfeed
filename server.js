@@ -26,8 +26,8 @@ const FEED_SETTINGS = {
 };
 // Each feed has its own cache, in-flight refresh, light JSON and compressed copies.
 const feedsState = {
-  game: { cache: { time: 0, data: null }, inflight: null, light: { data: null, json: "" }, compressed: { json: "", br: null, gzip: null, quality: 4 } },
-  ai: { cache: { time: 0, data: null }, inflight: null, light: { data: null, json: "" }, compressed: { json: "", br: null, gzip: null, quality: 4 } }
+  game: { cache: { time: 0, data: null }, inflight: null, light: { data: null, json: "" }, compressed: { json: "", br: null, gzip: null, quality: 11 } },
+  ai: { cache: { time: 0, data: null }, inflight: null, light: { data: null, json: "" }, compressed: { json: "", br: null, gzip: null, quality: 11 } }
 };
 function feedIdOf(v) { return v === "ai" ? "ai" : "game"; }
 
@@ -1112,6 +1112,22 @@ function noteClientError(k) {
   clientErrors[k] = Math.min(1000000, (clientErrors[k] || 0) + 1);
 }
 
+// Reset the compressed copies for a new feed JSON and start quality 11 in the
+// background, so repeat hits are ready and the first hit is not held up.
+function resetFeedCompression(comp, json) {
+  comp.json = json;
+  comp.br = null;
+  comp.gzip = null;
+  comp.warmToken = (comp.warmToken || 0) + 1;
+  comp.brBusy = false;
+  warmBrotli(comp, Buffer.from(json, "utf8"));
+}
+function prewarmFeedCompression(feedId, data) {
+  const comp = feedsState[feedId].compressed;
+  const json = lightFeedJson(feedId, data);
+  if (comp.json !== json) resetFeedCompression(comp, json);
+}
+
 // Serialize the light feed once per refresh, not on every /api/news hit.
 function lightFeedJson(feedId, data) {
   const fs = feedsState[feedId];
@@ -1178,6 +1194,7 @@ async function refresh(feedId) {
     // from the background, so the first page never waits for them.
     fs.cache = { time: anyFailed ? Date.now() - CACHE_TTL_MS + 2 * 60 * 1000 : Date.now(), data };
     fs.inflight = null;
+    prewarmFeedCompression(feedId, data);
     rebuildAllowedImages();
     enrichAll(built.items).catch(() => {});
     warmTopImages(built.items).catch(() => {});
@@ -1239,18 +1256,49 @@ const MIME = {
 // and re-read only when the file changes. This matches public/_headers.
 const staticCache = new Map();
 const COMPRESS_MIN = 512;
+
+// Strip full-line comments, indentation and blank lines from the boot script.
+// It works line by line and never joins lines, so strings, regular expressions
+// and automatic semicolon insertion behave the same. Sources with template
+// literals are left unchanged.
+function minifyJs(source) {
+  if (source.includes("`")) return source;
+  return source
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("//"))
+    .join("\n") + "\n";
+}
+
+// Quality 11 takes about 100 ms on the feed or the boot script, so build it
+// off the request path and fall back to gzip until it is ready.
+function warmBrotli(cache, body) {
+  if (!cache || cache.br || cache.brBusy) return;
+  cache.brBusy = true;
+  const token = (cache.warmToken = (cache.warmToken || 0) + 1);
+  zlib.brotliCompress(body, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: cache.quality || 11 } }, (err, out) => {
+    if (token !== cache.warmToken) return;
+    cache.brBusy = false;
+    if (!err && out) cache.br = out;
+  });
+}
+
 async function loadStatic(filePath) {
   const st = await fs.promises.stat(filePath);
   if (!st.isFile()) throw new Error("Not a file");
   const mtimeMs = Math.floor(st.mtimeMs);
   const hit = staticCache.get(filePath);
   if (hit && hit.mtimeMs === mtimeMs && hit.size === st.size) return hit;
-  const buf = await fs.promises.readFile(filePath);
+  let buf = await fs.promises.readFile(filePath);
+  const isAppJs = path.basename(filePath) === "app.js";
+  if (isAppJs) buf = Buffer.from(minifyJs(buf.toString("utf8")), "utf8");
   const entry = {
-    mtimeMs, size: st.size, buf, br: null, gzip: null, quality: 5,
-    etag: '"' + st.size.toString(16) + "-" + mtimeMs.toString(16) + '"'
+    mtimeMs, size: st.size, buf, br: null, gzip: null, brBusy: false, warmToken: 0,
+    quality: isAppJs ? 11 : 5,
+    etag: '"' + buf.length.toString(16) + "-" + mtimeMs.toString(16) + '"'
   };
   staticCache.set(filePath, entry);
+  if (isAppJs) warmBrotli(entry, buf);
   return entry;
 }
 
@@ -1311,12 +1359,22 @@ function pickEncoding(req) {
 function sendBody(req, res, status, body, headers, cache) {
   const type = String(headers["Content-Type"] || "");
   const canCompress = body.length >= COMPRESS_MIN && /^(text\/|application\/(json|manifest\+json|javascript))/.test(type);
-  const enc = canCompress ? pickEncoding(req) : "";
+  let enc = canCompress ? pickEncoding(req) : "";
   let out = body;
   if (enc && cache) {
     if (enc === "br") {
-      if (!cache.br) cache.br = zlib.brotliCompressSync(body, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: cache.quality || 4 } });
-      out = cache.br;
+      if (cache.br) {
+        out = cache.br;
+      } else if ((cache.quality || 4) >= 9) {
+        // Use gzip for this response while quality 11 builds in the background.
+        warmBrotli(cache, body);
+        if (!cache.gzip) cache.gzip = zlib.gzipSync(body, { level: 6 });
+        out = cache.gzip;
+        enc = "gzip";
+      } else {
+        cache.br = zlib.brotliCompressSync(body, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: cache.quality || 4 } });
+        out = cache.br;
+      }
     } else {
       if (!cache.gzip) cache.gzip = zlib.gzipSync(body, { level: 6 });
       out = cache.gzip;
@@ -1354,7 +1412,7 @@ const server = http.createServer(async (req, res) => {
       // and its compressed copies are reused until the next feed refresh.
       const json = lightFeedJson(feedId, data);
       const comp = feedsState[feedId].compressed;
-      if (comp.json !== json) { comp.json = json; comp.br = null; comp.gzip = null; }
+      if (comp.json !== json) resetFeedCompression(comp, json);
       sendJson(req, res, 200, json, comp);
       return;
     }
@@ -1583,6 +1641,8 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`Daily feeds running at http://localhost:${PORT}`);
   // Load the gaming feed and warm the first pictures at once, so the first
-  // visitor after a server start does not wait for all 18 feeds.
+  // visitor after a server start does not wait for all 18 feeds. Also build
+  // the quality 11 copy of the boot script before visitors arrive.
+  loadStatic(path.join(PUBLIC_DIR, "app.js")).catch(() => {});
   refresh("game").catch(() => {});
 });

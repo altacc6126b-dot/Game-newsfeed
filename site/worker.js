@@ -1274,10 +1274,50 @@ function inlineCssIntoIndexHtml(html, css) {
   });
 }
 
+// Strip full-line comments, indentation and blank lines from the boot script.
+// Same helper as server.js. It works line by line and never joins lines, so
+// strings, regular expressions and semicolon insertion behave the same.
+function minifyJs(source) {
+  if (source.includes("`")) return source;
+  return source
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("//"))
+    .join("\n") + "\n";
+}
+
 function shortHash(s) {
   let h = 0x811c9dc5;
   for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
   return (h >>> 0).toString(16);
+}
+
+// Serve the boot script minified, cached per asset version. Cloudflare's edge
+// does the Brotli compression, so no encoding header is set here.
+const appJsCache = { key: "", body: "", etag: "" };
+async function serveMinifiedAppJs(request, env) {
+  if (request.method !== "GET" && request.method !== "HEAD") return null;
+  const res = await env.ASSETS.fetch(new Request(request.url, { method: "GET" }));
+  if (!res || res.status !== 200) return null;
+  let src;
+  try { src = await res.text(); } catch { return null; }
+  const key = res.headers.get("etag") || shortHash(src) + "-" + src.length;
+  if (appJsCache.key !== key) {
+    const body = minifyJs(src);
+    appJsCache.key = key;
+    appJsCache.body = body;
+    appJsCache.etag = '"' + shortHash(body) + '"';
+  }
+  const headers = new Headers();
+  headers.set("Content-Type", res.headers.get("content-type") || "text/javascript; charset=utf-8");
+  headers.set("Cache-Control", res.headers.get("cache-control") || "public, max-age=60, stale-while-revalidate=604800");
+  headers.set("ETag", appJsCache.etag);
+  headers.set("X-Content-Type-Options", "nosniff");
+  const inm = request.headers.get("if-none-match") || "";
+  if (inm.split(",").some((tag) => { const t = tag.trim(); return t === appJsCache.etag || t === "W/" + appJsCache.etag; })) {
+    return new Response(null, { status: 304, headers });
+  }
+  return new Response(request.method === "HEAD" ? null : appJsCache.body, { status: 200, headers });
 }
 
 // Warm the edge cache with the first pictures of the feed, 600 px WebP only
@@ -1800,6 +1840,10 @@ export default {
     if (url.pathname === "/" || url.pathname === "/index.html") {
       const page = await serveIndexWithInlineCss(request, env);
       if (page) return page;
+    }
+    if (url.pathname === "/app.js") {
+      const script = await serveMinifiedAppJs(request, env);
+      if (script) return script;
     }
     return env.ASSETS.fetch(request);
   },
