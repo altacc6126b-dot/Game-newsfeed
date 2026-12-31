@@ -974,7 +974,7 @@ async function warmTopImages(items) {
       await writeImageEdge(null, cacheKey, got.type, got.buf, 604800);
     } catch { /* warming is optional */ }
   };
-  const workers = Array.from({ length: Math.min(4, jobs.length) }, async () => {
+  const workers = Array.from({ length: Math.min(6, jobs.length) }, async () => {
     while (next < jobs.length) await runOne(jobs[next++]);
   });
   await Promise.all(workers);

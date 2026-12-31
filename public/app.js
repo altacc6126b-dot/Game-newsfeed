@@ -166,12 +166,25 @@
     return new Date(then).toLocaleDateString(undefined, { month: "short", day: "numeric" });
   }
 
+  function itemTagSet(item) {
+    if (item._tagSet) return item._tagSet;
+    item._tagSet = new Set(item.tags || []);
+    return item._tagSet;
+  }
   function matchesTab(item, tab) {
     if (!tab.tags) return true;
-    const tags = item.tags || [];
-    return tab.tags.some((t) => tags.includes(t));
+    const set = itemTagSet(item);
+    return tab.tags.some((t) => set.has(t));
   }
 
+  function itemTitleLc(item) {
+    if (item._titleLc === undefined) item._titleLc = String(item.title || "").toLowerCase();
+    return item._titleLc;
+  }
+  function itemSourceLc(item) {
+    if (item._sourceLc === undefined) item._sourceLc = String(item.source || "").toLowerCase();
+    return item._sourceLc;
+  }
   function matchesQuery(item) {
     if (!state.query) return true;
     if (state.queryLower === undefined || state.queryCached !== state.query) {
@@ -179,7 +192,7 @@
       state.queryLower = state.query.toLowerCase();
     }
     const q = state.queryLower;
-    return String(item.title || "").toLowerCase().includes(q) || String(item.source || "").toLowerCase().includes(q);
+    return itemTitleLc(item).includes(q) || itemSourceLc(item).includes(q);
   }
 
   function itemsForTab(tabId) {
