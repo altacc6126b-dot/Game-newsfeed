@@ -1609,17 +1609,41 @@
 
   /* ===== Header ===== */
 
+  // The date text is the same all day and locale formatting is not cheap, so
+  // format it once per day instead of on every header update (boot + feed).
+  let headerDayKey = "";
+  let headerDayText = "";
+  let updatedTitleFor = "";
   function updateHeader() {
     const now = new Date();
-    todayLine.textContent = now.toLocaleDateString(undefined, {
-      weekday: "long", year: "numeric", month: "long", day: "numeric"
-    });
+    const dayKey = now.getFullYear() + "-" + (now.getMonth() + 1) + "-" + now.getDate();
+    if (dayKey !== headerDayKey) {
+      headerDayKey = dayKey;
+      headerDayText = now.toLocaleDateString(undefined, {
+        weekday: "long", year: "numeric", month: "long", day: "numeric"
+      });
+      todayLine.textContent = headerDayText;
+    } else if (todayLine.textContent !== headerDayText) {
+      todayLine.textContent = headerDayText;
+    }
     if (brandTitleEl && brandTitleEl.textContent !== state.def.title) brandTitleEl.textContent = state.def.title;
     if (document.title !== state.def.title) document.title = state.def.title;
     if (state.data) {
       updatedAt.textContent = "Updated " + relTime(state.data.generatedAt);
-      updatedAt.title = new Date(state.data.generatedAt).toLocaleString();
+      // The full date tooltip is not visible until hover. Set it after the
+      // first paint so its locale work is out of the boot path.
+      const stamp = state.data.generatedAt;
+      if (updatedTitleFor !== stamp) {
+        updatedTitleFor = stamp;
+        updatedAt.title = "";
+        afterFirstPaint(() => {
+          if (state.data && state.data.generatedAt === stamp) {
+            updatedAt.title = new Date(stamp).toLocaleString();
+          }
+        });
+      }
     } else {
+      updatedTitleFor = "";
       updatedAt.textContent = "";
       updatedAt.title = "";
     }
