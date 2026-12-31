@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const TABS = [
+  const GAME_TABS = [
     { id: "all", label: "All" },
     { id: "jrpg", label: "Anime & JRPG", tags: ["jrpg"] },
     { id: "pokemon", label: "Pokemon", tags: ["pokemon"] },
@@ -12,54 +12,140 @@
     { id: "coming", label: "Coming soon" }
   ];
 
+  const AI_TABS = [
+    { id: "all", label: "All" },
+    { id: "cheap", label: "Cheap & Strong", tags: ["cheap"] },
+    { id: "pricing", label: "Pricing & Deals", tags: ["pricing"] },
+    { id: "agents", label: "Coding Agents", tags: ["agents"] },
+    { id: "apps", label: "Apps & Beginner", tags: ["apps"] },
+    { id: "saved", label: "Saved" },
+    { id: "coming", label: "Coming soon" }
+  ];
+
   const TAG_LABEL = {
     jrpg: "Anime & JRPG",
     pokemon: "Pokemon",
     trending: "Trending",
     releases: "Release",
     trailers: "Trailer",
-    deals: "Deal"
+    deals: "Deal",
+    cheap: "Cheap & Strong",
+    pricing: "Pricing & Deals",
+    agents: "Coding Agents",
+    apps: "Apps & Beginner"
   };
 
-  const READ_KEY = "dgf.read";
-  const DELETED_KEY = "dgf.deleted";
-  const SAVED_KEY = "dgf.saved";
-  const MUTED_KEY = "dgf.mutedSources";
-  const SEEN_KEY = "dgf.lastSeen";
-  const FEED_KEY = "dgf.feedCache";
-  const ARTICLES_KEY = "dgf.articles";
+  const TAG_ORDER = {
+    game: ["pokemon", "jrpg", "deals", "releases", "trailers", "trending"],
+    ai: ["cheap", "pricing", "agents", "apps"]
+  };
+
+  // Coming soon words: gaming release dates, and AI launches, releases and
+  // offer end dates.
+  const GAME_RELEASE_WORD_RE = /\b(launch\w*|releas\w*|arriv\w*|drops?|dropping|debut\w*|premiere\w*|available|hits?|starts?|begins?|set for|delayed|comes out|coming out)\b/i;
+  const GAME_NOT_RELEASE_RE = /\b(event|events|reveal\w*|beta|betas|test|tests|testing|showcase|stream\w*|preview\w*|demo|demos|trailer\w*)\b/i;
+  const AI_RELEASE_WORD_RE = /\b(launch\w*|releas\w*|available|available now|rolls? out|rolling out|coming to|general availability|ga|out now|waitlists?|betas?|ends?|expir\w*|until|deadlines?)\b/i;
+  const AI_NOT_RELEASE_RE = /\b(event|events|reveal\w*|showcase|stream\w*|preview\w*|demos?|trailer\w*)\b/i;
+
+  const GAME_HOW_TO = [
+    "Tap a story to open the full article. Tap the article to close it.",
+    "A story turns grey after you open it. You can open it again at any time.",
+    "Swipe left or right to change newsfeed: Gaming and AI.",
+    "Swipe up for the next story. Swipe down for the previous story.",
+    "On the first story, pull down to refresh the feed.",
+    "Tap \u2606 Save to keep a story in the Saved tab. Saved stories stay on this phone.",
+    "Tap \u2197 Share to send the story link to a friend or copy it.",
+    "In an article, use A\u2212 and A+ in the top row to change the text size.",
+    "After Hide, tap Undo on the message to get the story back.",
+    "Tap the search button to find stories by title or source.",
+    "Coming soon lists release dates from story titles, soonest first.",
+    "Press Hide to remove a story from your feed.",
+    "On a keyboard, use the arrow keys. Left and right change feed. Esc closes an open article."
+  ];
+
+  const AI_HOW_TO = [
+    "Tap a story to open the full article. Tap the article to close it.",
+    "A story turns grey after you open it. You can open it again at any time.",
+    "Swipe left or right to change newsfeed: AI and Gaming.",
+    "Swipe up for the next story. Swipe down for the previous story.",
+    "On the first story, pull down to refresh the feed.",
+    "Tabs: Cheap & Strong models, Pricing & Deals, Coding Agents, Apps & Beginner.",
+    "Tap \u2606 Save to keep an AI story in this feed's Saved tab. Saved stories stay on this phone.",
+    "Tap \u2197 Share to send the story link to a friend or copy it.",
+    "In an article, use A\u2212 and A+ in the top row to change the text size.",
+    "After Hide, tap Undo on the message to get the story back.",
+    "Tap the search button to find AI stories by title or source.",
+    "Coming soon lists launch and deal end dates from story titles, soonest first.",
+    "This feed is separate from Gaming: its saved, hidden and read stories stay here.",
+    "On a keyboard, use the arrow keys. Left and right change feed. Esc closes an open article."
+  ];
+
+  const FEED_ORDER = ["game", "ai"];
+  const FEED_DEFS = {
+    game: {
+      id: "game", prefix: "dgf", title: "Daily Game Feed",
+      loading: "Gathering the latest news...", tabs: GAME_TABS,
+      comingWordRe: GAME_RELEASE_WORD_RE, comingNotRe: GAME_NOT_RELEASE_RE, howTo: GAME_HOW_TO,
+      filters: "Your filters hid " // full text is built in renderInfo
+    },
+    ai: {
+      id: "ai", prefix: "aif", title: "Daily AI Feed",
+      loading: "Gathering the latest AI news...", tabs: AI_TABS,
+      comingWordRe: AI_RELEASE_WORD_RE, comingNotRe: AI_NOT_RELEASE_RE, howTo: AI_HOW_TO,
+      filters: "Your filters hid "
+    }
+  };
+
+  // Storage keys come from the feed prefix. Gaming keeps its old dgf.* keys,
+  // so old saved, read and hidden stories stay after the update.
+  function storageKey(feedId, name) { return FEED_DEFS[feedId].prefix + "." + name; }
   const FONT_KEY = "dgf.fontScale";
   const SWIPE_GO = 34;      // how far you must drag to change story (px)
   const SWIPE_FAST = 0.16;  // fast flick speed (px per ms)
   const AXIS_LOCK = 6;      // direction is chosen after this small move (px)
   const PULL_GO = 90;       // how far you must pull down on the first story to refresh (px)
+  const FEED_GO = 60;       // how far you must drag sideways to change feed (px)
+  const SWIPE_MS = 110;     // story and feed exit animation (ms)
 
-  const state = {
-    data: null,
-    activeTab: "all",
-    index: 0,
-    expanded: false,
-    animating: false,
-    read: new Set(),
-    deleted: new Set(),
-    saved: [],
-    muted: new Set(),
-    query: "",
-    searchOpen: false,
-    lastSeen: 0,
-    newCount: 0,
-    loadingArticles: new Set(),
-    articleTried: new Set(),
-    prefetching: new Set(),
-    fontScale: 1,
-    loading: false
-  };
+  let fontScale = 1;
 
-  // Article text saved on the phone (id -> { c: text, f: full }), so a story
-  // you opened once opens at once, even with no network.
-  let articleStore = {};
-  // The last hidden story, kept for the Undo button on the toast.
-  let lastHidden = null;
+  // Each feed keeps its own story, tab, saved list, read marks, hidden list,
+  // muted sources, search, cached feed and article cache.
+  function makeFeedState(id) {
+    return {
+      id: id,
+      def: FEED_DEFS[id],
+      data: null,
+      activeTab: "all",
+      index: 0,
+      expanded: false,
+      animating: false,
+      read: new Set(),
+      deleted: new Set(),
+      saved: [],
+      muted: new Set(),
+      query: "",
+      searchOpen: false,
+      lastSeen: 0,
+      newCount: 0,
+      loadingArticles: new Set(),
+      articleTried: new Set(),
+      prefetching: new Set(),
+      loading: false,
+      itemsCache: null,
+      comingCache: null,
+      articleStore: {},
+      lastHidden: null,
+      loadedAt: 0,
+      tabEls: []
+    };
+  }
+
+  const FEEDS = { game: makeFeedState("game"), ai: makeFeedState("ai") };
+  let activeFeedId = "game";
+  // state is the feed on screen. Switch it only in showFeed().
+  let state = FEEDS[activeFeedId];
+  let feedSwitching = false;
   let prefetchTimer = null;
 
   let suppressClickUntil = 0;
@@ -98,55 +184,66 @@
   const searchClear = document.getElementById("searchClear");
   const deckProgress = document.getElementById("deckProgress");
   const progressFill = document.getElementById("progressFill");
+  const brandTitleEl = document.getElementById("brandTitle");
+  const feedSwitchEl = document.getElementById("feedSwitch");
 
   /* ===== Saved state (read, hidden, saved, muted sources) ===== */
 
-  function loadStore() {
+  function loadStore(fs) {
+    const k = (name) => storageKey(fs.id, name);
     try {
-      const r = JSON.parse(localStorage.getItem(READ_KEY) || "[]");
-      if (Array.isArray(r)) r.forEach((id) => state.read.add(String(id)));
+      const r = JSON.parse(localStorage.getItem(k("read")) || "[]");
+      if (Array.isArray(r)) r.forEach((id) => fs.read.add(String(id)));
     } catch (e) { /* no saved read list */ }
     try {
-      const d = JSON.parse(localStorage.getItem(DELETED_KEY) || "[]");
-      if (Array.isArray(d)) d.forEach((id) => state.deleted.add(String(id)));
+      const d = JSON.parse(localStorage.getItem(k("deleted")) || "[]");
+      if (Array.isArray(d)) d.forEach((id) => fs.deleted.add(String(id)));
     } catch (e) { /* no saved hidden list */ }
     try {
-      const s = JSON.parse(localStorage.getItem(SAVED_KEY) || "[]");
-      if (Array.isArray(s)) state.saved = s.filter((x) => x && x.id && x.title);
+      const s = JSON.parse(localStorage.getItem(k("saved")) || "[]");
+      if (Array.isArray(s)) fs.saved = s.filter((x) => x && x.id && x.title);
     } catch (e) { /* no saved stories */ }
     try {
-      const m = JSON.parse(localStorage.getItem(MUTED_KEY) || "[]");
-      if (Array.isArray(m)) m.forEach((name) => state.muted.add(String(name)));
+      const m = JSON.parse(localStorage.getItem(k("mutedSources")) || "[]");
+      if (Array.isArray(m)) m.forEach((name) => fs.muted.add(String(name)));
     } catch (e) { /* no muted sources */ }
     try {
-      const v = Number(localStorage.getItem(SEEN_KEY) || 0);
-      if (Number.isFinite(v) && v > 0) state.lastSeen = v;
+      const v = Number(localStorage.getItem(k("lastSeen")) || 0);
+      if (Number.isFinite(v) && v > 0) fs.lastSeen = v;
     } catch (e) { /* no last visit time */ }
     try {
-      const a = JSON.parse(localStorage.getItem(ARTICLES_KEY) || "{}");
-      if (a && typeof a === "object" && !Array.isArray(a)) articleStore = a;
+      const a = JSON.parse(localStorage.getItem(k("articles")) || "{}");
+      if (a && typeof a === "object" && !Array.isArray(a)) fs.articleStore = a;
     } catch (e) { /* no saved articles on the phone */ }
     try {
       const f = Number(localStorage.getItem(FONT_KEY) || 1);
-      if (Number.isFinite(f) && f >= 0.8 && f <= 1.5) state.fontScale = f;
+      if (Number.isFinite(f) && f >= 0.8 && f <= 1.5) fontScale = f;
     } catch (e) { /* default text size */ }
   }
 
-  function saveStore() {
+  function loadAllStores() {
+    FEED_ORDER.forEach((id) => loadStore(FEEDS[id]));
+  }
+
+  function saveStore(fs) {
+    fs = fs || state;
     try {
-      localStorage.setItem(READ_KEY, JSON.stringify([...state.read]));
-      localStorage.setItem(DELETED_KEY, JSON.stringify([...state.deleted]));
+      localStorage.setItem(storageKey(fs.id, "read"), JSON.stringify([...fs.read]));
+      localStorage.setItem(storageKey(fs.id, "deleted"), JSON.stringify([...fs.deleted]));
     } catch (e) { /* storage is full or blocked */ }
   }
 
-  function saveSavedLocal() {
-    try { localStorage.setItem(SAVED_KEY, JSON.stringify(state.saved)); } catch (e) { /* storage full */ }
+  function saveSavedLocal(fs) {
+    fs = fs || state;
+    try { localStorage.setItem(storageKey(fs.id, "saved"), JSON.stringify(fs.saved)); } catch (e) { /* storage full */ }
   }
-  function saveMutedLocal() {
-    try { localStorage.setItem(MUTED_KEY, JSON.stringify([...state.muted])); } catch (e) { /* storage blocked */ }
+  function saveMutedLocal(fs) {
+    fs = fs || state;
+    try { localStorage.setItem(storageKey(fs.id, "mutedSources"), JSON.stringify([...fs.muted])); } catch (e) { /* storage blocked */ }
   }
-  function saveSeenLocal() {
-    try { localStorage.setItem(SEEN_KEY, String(state.lastSeen)); } catch (e) { /* storage blocked */ }
+  function saveSeenLocal(fs) {
+    fs = fs || state;
+    try { localStorage.setItem(storageKey(fs.id, "lastSeen"), String(fs.lastSeen)); } catch (e) { /* storage blocked */ }
   }
 
   /* ===== Helpers ===== */
@@ -185,36 +282,44 @@
     if (item._sourceLc === undefined) item._sourceLc = String(item.source || "").toLowerCase();
     return item._sourceLc;
   }
-  function matchesQuery(item) {
-    if (!state.query) return true;
-    if (state.queryLower === undefined || state.queryCached !== state.query) {
-      state.queryCached = state.query;
-      state.queryLower = state.query.toLowerCase();
+  function matchesQuery(item, fs) {
+    fs = fs || state;
+    if (!fs.query) return true;
+    if (fs.queryLower === undefined || fs.queryCached !== fs.query) {
+      fs.queryCached = fs.query;
+      fs.queryLower = fs.query.toLowerCase();
     }
-    const q = state.queryLower;
+    const q = fs.queryLower;
     return itemTitleLc(item).includes(q) || itemSourceLc(item).includes(q);
   }
 
-  function itemsForTab(tabId) {
+  function itemsForTab(tabId, fs) {
+    fs = fs || state;
     if (tabId === "saved") {
-      return state.saved.filter((it) => !state.deleted.has(it.id) && matchesQuery(it));
+      return fs.saved.filter((it) => !fs.deleted.has(it.id) && matchesQuery(it, fs));
     }
     if (tabId === "coming") return [];
-    if (!state.data) return [];
-    const tab = TABS.find((t) => t.id === tabId) || TABS[0];
-    return state.data.items.filter((it) =>
-      !state.deleted.has(it.id) && !state.muted.has(it.source) && matchesTab(it, tab) && matchesQuery(it)
+    if (!fs.data) return [];
+    const tab = fs.def.tabs.find((t) => t.id === tabId) || fs.def.tabs[0];
+    return fs.data.items.filter((it) =>
+      !fs.deleted.has(it.id) && !fs.muted.has(it.source) && matchesTab(it, tab) && matchesQuery(it, fs)
     );
   }
 
   // The list for the open tab is kept until the feed, tab, saved set or hidden set changes.
-  let itemsCache = null;
-  let comingCache = null;
-  function invalidateItems(keepComing) { itemsCache = null; if (!keepComing) comingCache = null; }
+  function invalidateItems(keepComing, fs) {
+    fs = fs || state;
+    fs.itemsCache = null;
+    if (!keepComing) fs.comingCache = null;
+  }
+
+  function currentItemsOf(fs) {
+    if (!fs.itemsCache) fs.itemsCache = itemsForTab(fs.activeTab, fs);
+    return fs.itemsCache;
+  }
 
   function currentItems() {
-    if (!itemsCache) itemsCache = itemsForTab(state.activeTab);
-    return itemsCache;
+    return currentItemsOf(state);
   }
 
   function currentItem() {
@@ -223,7 +328,7 @@
   }
 
   function sortedTags(item) {
-    const order = ["pokemon", "jrpg", "deals", "releases", "trailers", "trending"];
+    const order = TAG_ORDER[state.id] || TAG_ORDER.game;
     return (item.tags || []).slice().sort((a, b) => order.indexOf(a) - order.indexOf(b));
   }
 
@@ -269,14 +374,14 @@
   /* ===== Article text size ===== */
 
   function applyFontScale() {
-    document.documentElement.style.setProperty("--art", String(state.fontScale));
+    document.documentElement.style.setProperty("--art", String(fontScale));
   }
 
   function changeFontScale(delta) {
-    state.fontScale = Math.round(Math.min(1.5, Math.max(0.8, state.fontScale + delta)) * 100) / 100;
-    try { localStorage.setItem(FONT_KEY, String(state.fontScale)); } catch (e) { /* storage blocked */ }
+    fontScale = Math.round(Math.min(1.5, Math.max(0.8, fontScale + delta)) * 100) / 100;
+    try { localStorage.setItem(FONT_KEY, String(fontScale)); } catch (e) { /* storage blocked */ }
     applyFontScale();
-    toast("Text size: " + Math.round(state.fontScale * 100) + "%");
+    toast("Text size: " + Math.round(fontScale * 100) + "%");
   }
 
   /* ===== Images: small resized copy first ===== */
@@ -351,31 +456,35 @@
 
   // Save the full article text on the phone. Small posts whose text is about
   // the same as the summary are not stored; the summary is already there.
-  function saveArticleToPhone(item) {
+  function saveArticleToPhone(item, fs) {
+    fs = fs || state;
     if (!item || item.kind === "deal" || !hasFullText(item)) return;
     // A broken value must never stop saving.
     if (typeof item.content !== "string") return;
     const text = item.content || "";
     if (text.length <= (item.summary || "").length + 20) return;
-    articleStore[item.id] = { c: text, f: !!item.full };
-    const keys = Object.keys(articleStore);
+    const store = fs.articleStore;
+    store[item.id] = { c: text, f: !!item.full };
+    const keys = Object.keys(store);
     let total = 0;
-    for (const k of keys) total += (articleStore[k] && articleStore[k].c ? articleStore[k].c.length : 0);
+    for (const k of keys) total += (store[k] && store[k].c ? store[k].c.length : 0);
     let i = 0;
     while ((keys.length - i > 80 || total > 300000) && i < keys.length) {
       const k = keys[i++];
-      total -= (articleStore[k] && articleStore[k].c ? articleStore[k].c.length : 0);
-      delete articleStore[k];
+      total -= (store[k] && store[k].c ? store[k].c.length : 0);
+      delete store[k];
     }
-    try { localStorage.setItem(ARTICLES_KEY, JSON.stringify(articleStore)); } catch (e) { /* storage full */ report("storage_fail"); }
+    try { localStorage.setItem(storageKey(fs.id, "articles"), JSON.stringify(store)); } catch (e) { /* storage full */ report("storage_fail"); }
   }
 
   // Put phone-saved article text back on stories that came without it.
-  function applyPhoneArticles(items) {
+  function applyPhoneArticles(items, fs) {
+    fs = fs || state;
     if (!Array.isArray(items)) return;
+    const store = fs.articleStore;
     for (const it of items) {
       if (it.kind === "deal" || hasFullText(it)) continue;
-      const c = articleStore[it.id];
+      const c = store[it.id];
       if (c && typeof c.c === "string" && c.c.length > (it.summary || "").length) {
         it.content = c.c;
         it.full = true;
@@ -385,12 +494,14 @@
 
   // Keep the last feed on the phone so the first story shows at once on the
   // next visit. The fresh feed replaces it as soon as it arrives.
-  function saveFeedCache(data) {
+  function saveFeedCache(data, fs) {
+    fs = fs || state;
     try {
       const light = {
         generatedAt: data.generatedAt,
         hiddenSwitch2: data.hiddenSwitch2,
         hiddenSports: data.hiddenSports,
+        hiddenNotAi: data.hiddenNotAi,
         sources: data.sources,
         items: data.items.map((it) => ({
           id: it.id, title: it.title, link: it.link, date: it.date, timestamp: it.timestamp,
@@ -398,24 +509,25 @@
           source: it.source, kind: it.kind, tags: it.tags, video: !!it.video
         }))
       };
-      localStorage.setItem(FEED_KEY, JSON.stringify(light));
+      localStorage.setItem(storageKey(fs.id, "feedCache"), JSON.stringify(light));
     } catch (e) { /* storage is full or blocked */ report("storage_fail"); }
   }
 
-  function restoreFeedCache() {
+  function restoreFeedCache(fs) {
     try {
-      const raw = localStorage.getItem(FEED_KEY);
+      const raw = localStorage.getItem(storageKey(fs.id, "feedCache"));
       if (!raw) return false;
       const c = JSON.parse(raw);
       if (!c || !Array.isArray(c.items) || !c.items.length) return false;
       const gen = Date.parse(c.generatedAt || 0);
       if (!Number.isFinite(gen) || Date.now() - gen > 12 * 3600 * 1000) return false;
-      c.items = c.items.filter((it) => it && it.id && it.title && !state.deleted.has(it.id));
+      c.items = c.items.filter((it) => it && it.id && it.title && !fs.deleted.has(it.id));
       if (!c.items.length) return false;
       if (!Array.isArray(c.sources)) c.sources = [];
-      applyPhoneArticles(c.items);
-      state.data = c;
-      invalidateItems();
+      applyPhoneArticles(c.items, fs);
+      fs.data = c;
+      fs.loadedAt = gen;
+      invalidateItems(false, fs);
       return true;
     } catch (e) { return false; }
   }
@@ -509,26 +621,23 @@
     return { ts, label: new Date(ts).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) };
   }
 
-  // Only titles that talk about a launch or release count. A date in a title
-  // like "event starts Dec. 30" or "reveal on Jan. 5" is not a release date.
-  const RELEASE_WORD_RE = /\b(launch\w*|releas\w*|arriv\w*|drops?|dropping|debut\w*|premiere\w*|available|hits?|starts?|begins?|set for|delayed|comes out|coming out)\b/i;
-  // A date about an event, reveal, beta, test, stream or trailer is not a
-  // release date, even when the title uses a word like "starts" or "set for".
-  const NOT_RELEASE_RE = /\b(event|events|reveal\w*|beta|betas|test|tests|testing|showcase|stream\w*|preview\w*|demo|demos|trailer\w*)\b/i;
-
+  // Only titles that talk about a launch, release or end date count. A date in
+  // a title like "event starts Dec. 30" or "reveal on Jan. 5" does not count.
   function comingItems() {
     if (!state.data) return [];
-    if (comingCache) return comingCache;
+    if (state.comingCache) return state.comingCache;
+    const wordRe = state.def.comingWordRe;
+    const notRe = state.def.comingNotRe;
     const list = [];
     state.data.items.forEach((it) => {
       if (it.kind === "deal" || state.deleted.has(it.id) || state.muted.has(it.source)) return;
       const title = it.title || "";
-      if (!RELEASE_WORD_RE.test(title) || NOT_RELEASE_RE.test(title)) return;
+      if (!wordRe.test(title) || notRe.test(title)) return;
       const d = parseReleaseDate(title);
       if (d) list.push({ item: it, ts: d.ts, label: d.label });
     });
     list.sort((a, b) => a.ts - b.ts);
-    comingCache = list;
+    state.comingCache = list;
     return list;
   }
 
@@ -620,7 +729,7 @@
       toast("This story has no link to share.");
       return;
     }
-    const title = item.title || "Daily Game Feed";
+    const title = item.title || state.def.title;
     if (navigator.share) {
       try {
         navigator.share({ title: title, text: title, url: url }).catch(() => { /* closed or blocked */ });
@@ -696,14 +805,13 @@
 
   /* ===== Tabs ===== */
 
-  const tabEls = [];
-
   function renderTabs() {
+    const tabs = state.def.tabs;
     // Count the stories for every tab in one pass over the feed, so a search
     // keystroke does not walk the list once per tab.
     const counts = {};
-    for (const tab of TABS) counts[tab.id] = 0;
-    const tagTabs = TABS.filter((t) => t.tags);
+    for (const tab of tabs) counts[tab.id] = 0;
+    const tagTabs = tabs.filter((t) => t.tags);
     const hasQuery = !!state.query;
     if (state.data) {
       for (const it of state.data.items) {
@@ -721,12 +829,12 @@
     }
     counts.saved = state.saved.filter((it) => !state.deleted.has(it.id)).length;
     counts.coming = comingItems().length;
-    // Build the buttons once, then only change the numbers and the active
-    // mark. A search keystroke no longer destroys and rebuilds the tab row.
-    if (tabEls.length !== TABS.length) {
+    // Build the buttons once per feed, then only change the numbers and the
+    // active mark. A search keystroke does not rebuild the tab row.
+    if (state.tabEls.length !== tabs.length) {
       tabsEl.textContent = "";
-      tabEls.length = 0;
-      TABS.forEach((tab) => {
+      state.tabEls.length = 0;
+      tabs.forEach((tab) => {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "tab";
@@ -748,19 +856,134 @@
           renderTabs();
           renderDeck();
         });
-        tabEls.push(btn);
+        state.tabEls.push(btn);
         tabsEl.appendChild(btn);
       });
     }
-    TABS.forEach((tab, i) => {
-      const btn = tabEls[i];
+    tabs.forEach((tab, i) => {
+      const btn = state.tabEls[i];
       const on = state.activeTab === tab.id;
       btn.className = "tab" + (on ? " active" : "");
       btn.setAttribute("aria-pressed", on ? "true" : "false");
       const txt = String(counts[tab.id]);
       if (btn._count.textContent !== txt) btn._count.textContent = txt;
     });
+    renderFeedSwitch();
     syncHudHeight();
+  }
+
+  /* ===== Newsfeeds: Gaming and AI ===== */
+
+  function prefersReducedMotion() {
+    try { return window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches; } catch (e) { return false; }
+  }
+
+  function feedShortName(id) { return id === "ai" ? "AI" : "Gaming"; }
+
+  function renderFeedSwitch() {
+    if (!feedSwitchEl) return;
+    FEED_ORDER.forEach((id) => {
+      let btn = feedSwitchEl.querySelector('[data-feed="' + id + '"]');
+      if (!btn) {
+        btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "feed-btn";
+        btn.setAttribute("data-feed", id);
+        const dot = document.createElement("span");
+        dot.className = "feed-dot";
+        const label = document.createElement("span");
+        label.textContent = feedShortName(id);
+        btn.append(dot, label);
+        btn.title = id === "ai" ? "AI news. Swipe left." : "Gaming news. Swipe right.";
+        btn.addEventListener("click", () => {
+          if (state.id === id || feedSwitching || state.animating || state.expanded) return;
+          switchFeed(id);
+        });
+        feedSwitchEl.appendChild(btn);
+      }
+      const on = state.id === id;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+
+  // Show a feed that is already in memory. Its own tab, story, saved list,
+  // search and caches stay as they were.
+  function showFeed(feedId) {
+    activeFeedId = feedId;
+    state = FEEDS[feedId];
+    document.title = state.def.title;
+    if (brandTitleEl) brandTitleEl.textContent = state.def.title;
+    syncSearchUi();
+    updateNewPill();
+    updateHeader();
+    tabsEl.textContent = "";
+    state.tabEls.length = 0;
+    renderTabs();
+    renderDeck();
+    syncHudHeight();
+    if (!infoSheet.hidden) renderInfo();
+  }
+
+  // Load a feed once. Cached data shows at once; a feed older than 10 minutes
+  // refreshes quietly in the background.
+  function ensureFeed(feedId) {
+    const fs = FEEDS[feedId];
+    if (!fs.data) { loadFor(feedId, false); return; }
+    const age = Date.now() - Date.parse(fs.data.generatedAt || 0);
+    if (!Number.isFinite(age) || age > 10 * 60 * 1000) loadFor(feedId, false, 0, true);
+  }
+
+  // Switch feeds with a short sideways slide. fromGesture is true when a
+  // finger swipe already started the exit animation.
+  function switchFeed(targetId, fromGesture) {
+    if (!FEED_DEFS[targetId] || targetId === state.id) return false;
+    if (feedSwitching || state.expanded || !infoSheet.hidden) return false;
+    if (state.animating && !fromGesture) return false;
+    const fromIdx = FEED_ORDER.indexOf(state.id);
+    const toIdx = FEED_ORDER.indexOf(targetId);
+    if (fromIdx < 0 || toIdx < 0) return false;
+    // A finger to the left goes to the next feed: the deck leaves to the left
+    // and the new feed comes in from the right.
+    const dir = toIdx > fromIdx ? -1 : 1;
+    const fs = state;
+    fs.animating = true;
+    feedSwitching = true;
+    suppressClickUntil = Date.now() + 420;
+    const oldEl = feedEl.firstElementChild;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      fs.animating = false;
+      showFeed(targetId);
+      const el = feedEl.firstElementChild;
+      if (el && !prefersReducedMotion()) {
+        el.style.transition = "none";
+        el.style.transform = "translate3d(" + (dir < 0 ? "44px" : "-44px") + ", 0, 0)";
+        el.style.opacity = "0.55";
+        void el.offsetWidth;
+        el.style.transition = "transform 0.17s ease-out, opacity 0.17s ease-out";
+        el.style.transform = "";
+        el.style.opacity = "";
+        setTimeout(() => {
+          el.style.transition = "";
+          el.style.transform = "";
+          el.style.opacity = "";
+        }, 220);
+      }
+      feedSwitching = false;
+      ensureFeed(targetId);
+    };
+    if (oldEl && !prefersReducedMotion()) {
+      oldEl.style.transition = "transform 0.11s ease-in, opacity 0.11s ease-in";
+      oldEl.style.transform = "translate3d(" + (dir * 110) + "%, 0, 0)";
+      oldEl.style.opacity = "0";
+      setTimeout(finish, 110);
+    } else {
+      finish();
+    }
+    return true;
   }
 
   /* ===== Story view ===== */
@@ -1164,12 +1387,16 @@
     if (list.length === 0) {
       const p = document.createElement("p");
       p.className = "coming-note";
-      p.textContent = "No release dates are in today's stories. Check back after a refresh.";
+      p.textContent = state.id === "ai"
+        ? "No launch or deal end dates are in today's stories. Check back after a refresh."
+        : "No release dates are in today's stories. Check back after a refresh.";
       inner.appendChild(p);
     } else {
       const note = document.createElement("p");
       note.className = "coming-note";
-      note.textContent = "Release dates found in story titles, soonest first. Tap a story to open it in the All tab.";
+      note.textContent = state.id === "ai"
+        ? "Launch and deal end dates found in story titles, soonest first. Tap a story to open it in the All tab."
+        : "Release dates found in story titles, soonest first. Tap a story to open it in the All tab.";
       inner.appendChild(note);
       list.forEach((row) => {
         const btn = document.createElement("button");
@@ -1250,7 +1477,9 @@
   // you read, so a tap shows the whole article at once. Skipped on Save-Data,
   // 2G, or when the phone is offline.
   function prefetchNext(items, index) {
-    if (!items || state.activeTab === "coming") return;
+    const fs = state;
+    const feedId = fs.id;
+    if (!items || fs.activeTab === "coming") return;
     if (document.visibilityState === "hidden" || navigator.onLine === false) return;
     const conn = navigator.connection;
     if (conn && (conn.saveData || /(^|-)2g$/.test(conn.effectiveType || ""))) return;
@@ -1259,15 +1488,16 @@
       const it = items[index + k];
       if (!it) continue;
       if (it.kind === "deal" || hasFullText(it)) continue;
-      if (state.loadingArticles.has(it.id) || state.articleTried.has(it.id) || state.prefetching.has(it.id)) continue;
+      if (fs.loadingArticles.has(it.id) || fs.articleTried.has(it.id) || fs.prefetching.has(it.id)) continue;
       targets.push(it);
     }
     if (!targets.length) return;
     prefetchTimer = setTimeout(() => {
       prefetchTimer = null;
+      if (activeFeedId !== feedId) return;
       targets.forEach((it) => {
-        if (state.loadingArticles.has(it.id) || state.prefetching.has(it.id) || hasFullText(it)) return;
-        state.prefetching.add(it.id);
+        if (fs.loadingArticles.has(it.id) || fs.prefetching.has(it.id) || hasFullText(it)) return;
+        fs.prefetching.add(it.id);
         fetchArticleData(it.id)
           .then((data) => {
             if (!data || typeof data.content !== "string" || data.content.length <= (it.content || "").length) return;
@@ -1275,16 +1505,16 @@
             if (data.full) it.full = true;
             if (data.image && !it.image) it.image = data.image;
             if (!hasFullText(it)) return;
-            syncLiveItem(it);
-            saveArticleToPhone(it);
-            const savedCopy = state.saved.find((s) => s.id === it.id);
+            syncLiveItem(it, fs);
+            saveArticleToPhone(it, fs);
+            const savedCopy = fs.saved.find((s) => s.id === it.id);
             if (savedCopy) {
               savedCopy.content = it.content;
               savedCopy.image = it.image;
               savedCopy.full = it.full;
-              saveSavedLocal();
+              saveSavedLocal(fs);
             }
-            if (state.expanded) {
+            if (activeFeedId === feedId && fs.expanded) {
               const cur = currentItem();
               if (cur && cur.id === it.id) refreshExpanded(cur);
             }
@@ -1292,7 +1522,7 @@
           .catch(() => {
             // Offline or failed: the normal load runs when the story is opened.
           })
-          .finally(() => state.prefetching.delete(it.id));
+          .finally(() => fs.prefetching.delete(it.id));
       });
     }, 500);
   }
@@ -1373,8 +1603,9 @@
 
   // After a feed refresh the story list has new item objects. Copy the loaded
   // article onto the live item so the text is not lost or left loading.
-  function syncLiveItem(item) {
-    const items = state.data ? state.data.items : [];
+  function syncLiveItem(item, fs) {
+    fs = fs || state;
+    const items = fs.data ? fs.data.items : [];
     for (let i = 0; i < items.length; i++) {
       const live = items[i];
       if (live !== item && live.id === item.id) {
@@ -1409,6 +1640,8 @@
   }
 
   function startArticleWork(item) {
+    const fs = state;
+    const feedId = fs.id;
     fetchArticleData(item.id)
       .then((data) => {
         if (data && typeof data.content === "string" && data.content.length > (item.content || "").length) item.content = data.content;
@@ -1416,29 +1649,30 @@
         // Only real full content hides the calm note. If the article is still
         // short, keep the note and try again the next time the story is opened.
         item.full = !!(data && data.full);
-        if (!hasFullText(item)) state.articleTried.delete(item.id);
+        if (!hasFullText(item)) fs.articleTried.delete(item.id);
         if (!hasFullText(item) && data && data.full === false) report("article_short");
-        syncLiveItem(item);
-        saveArticleToPhone(item);
-        const savedCopy = state.saved.find((s) => s.id === item.id);
+        syncLiveItem(item, fs);
+        saveArticleToPhone(item, fs);
+        const savedCopy = fs.saved.find((s) => s.id === item.id);
         if (savedCopy) {
           savedCopy.content = item.content;
           savedCopy.image = item.image;
           savedCopy.full = item.full;
-          saveSavedLocal();
+          saveSavedLocal(fs);
         }
       })
       .catch((err) => {
         // Could not get the text now (for example, offline). Show the calm
         // note instead of a loading message, and try again next time.
         report(err && err.name === "AbortError" ? "article_timeout" : "article_fail");
-        state.articleTried.delete(item.id);
+        fs.articleTried.delete(item.id);
         item.full = false;
       })
       .finally(() => {
-        state.loadingArticles.delete(item.id);
+        fs.loadingArticles.delete(item.id);
+        if (activeFeedId !== feedId) return;
         const live = currentItem();
-        if (state.expanded && live && live.id === item.id) refreshExpanded(live);
+        if (fs.expanded && live && live.id === item.id) refreshExpanded(live);
       });
   }
 
@@ -1446,7 +1680,7 @@
     // A story opened before the next feed load may still have its text on
     // the phone. Apply it now so no network request is needed.
     if (!hasFullText(item)) {
-      const c = articleStore[item.id];
+      const c = state.articleStore[item.id];
       if (c && typeof c.c === "string" && c.c.length > (item.summary || "").length) {
         item.content = c.c;
         item.full = true;
@@ -1511,28 +1745,34 @@
     enterClass = "enter-next";
     renderTabs();
     renderDeck();
-    lastHidden = { item, dataItems, dataIdx, wasSaved, wasRead };
+    state.lastHidden = { feedId: state.id, item, dataItems, dataIdx, wasSaved, wasRead };
     toastUndo("Story hidden.", "Undo", undoHide);
   }
 
   // Put the last hidden story back where it was.
   function undoHide() {
-    const h = lastHidden;
-    lastHidden = null;
-    if (!h || !state.data) return;
-    state.deleted.delete(h.item.id);
-    if (h.wasRead) state.read.add(h.item.id);
-    if (h.wasSaved && !state.saved.some((s) => s.id === h.item.id)) state.saved.unshift(h.wasSaved);
+    // The Undo button can still be visible after a feed switch, so act on the
+    // feed that hid the story.
+    const fs = state;
+    const h = fs.lastHidden;
+    fs.lastHidden = null;
+    if (!h || !FEEDS[h.feedId]) return;
+    const target = FEEDS[h.feedId];
+    if (!target.data) return;
+    target.deleted.delete(h.item.id);
+    if (h.wasRead) target.read.add(h.item.id);
+    if (h.wasSaved && !target.saved.some((s) => s.id === h.item.id)) target.saved.unshift(h.wasSaved);
     // Put the story back at the exact feed slot it came from, so ties in
     // time and source order do not move it to the end of the feed.
-    const list = state.data.items;
+    const list = target.data.items;
     if (list && !list.some((it) => it.id === h.item.id)) {
       const at = h.dataIdx >= 0 ? Math.min(h.dataIdx, list.length) : list.length;
       list.splice(at, 0, h.item);
     }
-    saveStore();
-    saveSavedLocal();
-    invalidateItems();
+    saveStore(target);
+    saveSavedLocal(target);
+    invalidateItems(false, target);
+    if (target !== state) { toast("Story restored in the other feed."); return; }
     const items = currentItems();
     const i = items.findIndex((it) => it.id === h.item.id);
     if (i >= 0) state.index = i;
@@ -1544,7 +1784,7 @@
 
   /* ===== Swipe gestures ===== */
   // Swipe up = next story, swipe down = previous story (TikTok style).
-  // Swipe left = previous story, swipe right = next story.
+  // Swipe left = next newsfeed, swipe right = previous newsfeed.
   // Touch events are used for fingers, pointer events for mouse and pen.
   function attachGestures(story, chip) {
     let active = false;
@@ -1559,6 +1799,7 @@
     let curDir = 0;
     let curInRange = false;
     let curPull = false;
+    let curTarget = "";
     let tLock = 0;
     let tLast = 0;
     let chipLabel = "";
@@ -1615,19 +1856,29 @@
       }
       tLast = performance.now();
       let dir;
-      if (axis === "x") dir = dx < 0 ? -1 : 1; // left = previous, right = next
-      else dir = dy < 0 ? 1 : -1;              // up = next, down = previous
-      const items = currentItems();
-      const target = state.index + dir;
-      const inRange = target >= 0 && target < items.length;
+      let inRange;
+      let targetId = "";
       const primary = axis === "x" ? dx : dy;
       const dist = Math.abs(primary);
+      if (axis === "x") {
+        // Finger left = next feed (Gaming to AI), finger right = previous feed.
+        dir = dx < 0 ? 1 : -1;
+        const at = FEED_ORDER.indexOf(state.id);
+        targetId = FEED_ORDER[at + dir] || "";
+        inRange = !!targetId;
+      } else {
+        dir = dy < 0 ? 1 : -1; // up = next, down = previous
+        const items = currentItems();
+        const target = state.index + dir;
+        inRange = target >= 0 && target < items.length;
+      }
       // Pull down on the first story = pull to refresh (there is no previous story there).
       const pull = axis === "y" && dir === -1 && !inRange;
       const movePx = inRange ? primary : pull ? Math.min(primary * 0.45, 80) : primary * 0.35;
       curDir = dir;
       curInRange = inRange;
       curPull = pull;
+      curTarget = targetId;
 
       if (axis === "x") story.style.transform = "translate3d(" + movePx + "px, 0, 0)";
       else story.style.transform = "translate3d(0, " + movePx + "px, 0)";
@@ -1635,17 +1886,19 @@
 
       let label;
       if (inRange) {
-        if (axis === "x") label = dir > 0 ? "Next \u2192" : "\u2190 Previous";
+        if (axis === "x") label = dir > 0 ? feedShortName(targetId) + " \u2192" : "\u2190 " + feedShortName(targetId);
         else label = dir > 0 ? "Next \u2191" : "\u2193 Previous";
       } else if (pull) {
         label = dist >= PULL_GO ? "Release to refresh" : "Pull to refresh";
+      } else if (axis === "x") {
+        label = feedShortName(state.id) + " feed";
       } else {
         label = dir > 0 ? "Last story" : "First story";
       }
       // Only touch the page when the chip text or state really changes.
       if (chipLabel !== label) { chip.textContent = label; chipLabel = label; }
       if (!chipShown) { chip.classList.add("show"); chipShown = true; }
-      const ready = pull ? dist >= PULL_GO : (inRange && dist >= SWIPE_GO);
+      const ready = axis === "x" ? (inRange && dist >= FEED_GO) : pull ? dist >= PULL_GO : (inRange && dist >= SWIPE_GO);
       if (chipReady !== ready) {
         chip.classList.toggle("ready", ready);
         chipReady = ready;
@@ -1667,7 +1920,10 @@
       const dir = curDir;
       const inRange = curInRange;
       const wasPull = curPull;
-      const shouldGo = inRange && (dist >= SWIPE_GO || (speed >= SWIPE_FAST && dist >= 10));
+      const targetId = curTarget;
+      const shouldGo = inRange && (ax === "x"
+        ? (dist >= FEED_GO || (speed >= SWIPE_FAST && dist >= 10))
+        : (dist >= SWIPE_GO || (speed >= SWIPE_FAST && dist >= 10)));
 
       suppressClickUntil = Date.now() + 420;
       axis = null;
@@ -1676,6 +1932,7 @@
       dy = 0;
       curDir = 0;
       curPull = false;
+      curTarget = "";
 
       if (shouldGo) {
         hideChip();
@@ -1686,18 +1943,26 @@
           ? "translate3d(" + (sign * 110) + "%, 0, 0)"
           : "translate3d(0, " + (sign * 110) + "%, 0)";
         story.style.opacity = "0";
-        const tabAt = state.activeTab;
-        const idAt = story.dataset.id;
-        setTimeout(() => {
-          // If the tab or the story changed during the short exit animation,
-          // do not move a story in the new list.
-          const cur = currentItem();
-          if (state.activeTab !== tabAt || !cur || cur.id !== idAt) {
+        if (ax === "x") {
+          // Sideways swipe: switch to the other feed.
+          if (!switchFeed(targetId, true)) {
             state.animating = false;
-            return;
+            resetVisuals();
           }
-          moveStory(dir);
-        }, 110);
+        } else {
+          const tabAt = state.activeTab;
+          const idAt = story.dataset.id;
+          setTimeout(() => {
+            // If the tab or the story changed during the short exit animation,
+            // do not move a story in the new list.
+            const cur = currentItem();
+            if (state.activeTab !== tabAt || !cur || cur.id !== idAt) {
+              state.animating = false;
+              return;
+            }
+            moveStory(dir);
+          }, SWIPE_MS);
+        }
       } else if (wasPull && dist >= PULL_GO) {
         resetVisuals();
         suppressClickUntil = Date.now() + 600;
@@ -1707,7 +1972,7 @@
         }
       } else {
         resetVisuals();
-        if (!inRange && !wasPull && dist >= SWIPE_GO) {
+        if (ax === "y" && !inRange && dist >= SWIPE_GO) {
           toast(dir > 0 ? "This is the last story." : "This is the first story.");
         }
       }
@@ -1789,21 +2054,7 @@
     infoCard.appendChild(h);
 
     const list = document.createElement("ul");
-    [
-      "Tap a story to open the full article. Tap the article to close it.",
-      "A story turns grey after you open it. You can open it again at any time.",
-      "Swipe left for the previous story. Swipe right for the next story.",
-      "Swipe up for the next story. Swipe down for the previous story.",
-      "On the first story, pull down to refresh the feed.",
-      "Tap \u2606 Save to keep a story in the Saved tab. Saved stories stay on this phone.",
-      "Tap \u2197 Share to send the story link to a friend or copy it.",
-      "In an article, use A\u2212 and A+ in the top row to change the text size.",
-      "After Hide, tap Undo on the message to get the story back.",
-      "Tap the search button to find stories by title or source.",
-      "Coming soon lists release dates from story titles, soonest first.",
-      "Press Hide to remove a story from your feed.",
-      "On a keyboard, use the arrow keys. Esc closes an open article."
-    ].forEach((t) => {
+    state.def.howTo.forEach((t) => {
       const li = document.createElement("li");
       li.textContent = t;
       list.appendChild(li);
@@ -1817,12 +2068,18 @@
       infoCard.appendChild(hf);
 
       const hidden = [];
-      if (d.hiddenSwitch2) hidden.push(d.hiddenSwitch2 + " Switch 2 exclusive " + (d.hiddenSwitch2 === 1 ? "story" : "stories"));
-      if (d.hiddenSports) hidden.push(d.hiddenSports + " sports or racing " + (d.hiddenSports === 1 ? "story" : "stories"));
+      let hiddenSuffix;
+      if (state.id === "ai") {
+        if (d.hiddenNotAi) hidden.push(d.hiddenNotAi + " non-AI " + (d.hiddenNotAi === 1 ? "story" : "stories"));
+        hiddenSuffix = " General tech sources only keep stories that talk about AI.";
+      } else {
+        if (d.hiddenSwitch2) hidden.push(d.hiddenSwitch2 + " Switch 2 exclusive " + (d.hiddenSwitch2 === 1 ? "story" : "stories"));
+        if (d.hiddenSports) hidden.push(d.hiddenSports + " sports or racing " + (d.hiddenSports === 1 ? "story" : "stories"));
+        hiddenSuffix = " Pokemon Winds and Waves is always kept. Stories about games that also come to PC or mobile are kept.";
+      }
       const p1 = document.createElement("p");
       p1.textContent =
-        "Your filters hid " + (hidden.length ? hidden.join(" and ") + " today." : "nothing today.") +
-        " Pokemon Winds and Waves is always kept. Stories about games that also come to PC or mobile are kept.";
+        "Your filters hid " + (hidden.length ? hidden.join(" and ") + " today." : "nothing today.") + hiddenSuffix;
       infoCard.appendChild(p1);
 
       const hs = document.createElement("h4");
@@ -1927,27 +2184,36 @@
     todayLine.textContent = now.toLocaleDateString(undefined, {
       weekday: "long", year: "numeric", month: "long", day: "numeric"
     });
+    if (brandTitleEl && brandTitleEl.textContent !== state.def.title) brandTitleEl.textContent = state.def.title;
+    if (document.title !== state.def.title) document.title = state.def.title;
     if (state.data) {
       updatedAt.textContent = "Updated " + relTime(state.data.generatedAt);
       updatedAt.title = new Date(state.data.generatedAt).toLocaleString();
+    } else {
+      updatedAt.textContent = "";
+      updatedAt.title = "";
     }
   }
 
   /* ===== Load the feed ===== */
 
-  async function load(force, attempt, silent) {
-    if (state.loading) return;
-    state.loading = true;
-    if (!silent) {
+  // Load one feed. The feed may not be the one on screen if the user switched
+  // while the request was running, so every UI update checks it.
+  async function loadFor(feedId, force, attempt, silent) {
+    const fs = FEEDS[feedId];
+    if (!fs || fs.loading) return;
+    fs.loading = true;
+    const isActive = () => activeFeedId === feedId;
+    if (isActive() && !silent) {
       refreshBtn.disabled = true;
       refreshBtn.classList.add("spinning");
     }
-    const hadData = !!state.data;
-    const prevItem = hadData ? currentItem() : null;
-    const wasExpanded = state.expanded;
+    const hadData = !!fs.data;
+    const prevItem = hadData ? (itemsForTab(fs.activeTab, fs)[fs.index] || null) : null;
+    const wasExpanded = fs.expanded;
     const startedAt = Date.now();
     try {
-      if (!hadData) {
+      if (!hadData && isActive()) {
         feedEl.textContent = "";
         const box = document.createElement("div");
         box.className = "deck-state";
@@ -1955,7 +2221,7 @@
         sp.className = "spinner";
         sp.setAttribute("aria-hidden", "true");
         const p = document.createElement("p");
-        p.textContent = "Gathering the latest news...";
+        p.textContent = fs.def.loading;
         box.appendChild(sp);
         box.appendChild(p);
         feedEl.appendChild(box);
@@ -1964,9 +2230,11 @@
       const timer = setTimeout(() => ctl.abort(), 25000);
       let res;
       try {
-        // The page head preloads /api/news, so a normal load reuses that
-        // request. The server already sends Cache-Control: no-store.
-        res = await fetch("/api/news" + (force ? "?refresh=1" : ""), { cache: force ? "no-store" : "default", signal: ctl.signal });
+        // The page head preloads the gaming feed, so a normal load reuses that
+        // request. The AI feed loads with its feed id.
+        const base = feedId === "ai" ? "/api/news?feed=ai" : "/api/news";
+        const url = base + (force ? (feedId === "ai" ? "&refresh=1" : "?refresh=1") : "");
+        res = await fetch(url, { cache: force ? "no-store" : "default", signal: ctl.signal });
       } finally {
         clearTimeout(timer);
       }
@@ -1976,13 +2244,13 @@
       // An empty list (for example every source is down on a fresh server)
       // must not wipe the stories the page already shows. Treat it as a
       // failed refresh: keep the old stories, show a toast on a manual press.
-      if (data.items.length === 0 && hadData && currentItems().length > 0) {
+      if (data.items.length === 0 && hadData && itemsForTab(fs.activeTab, fs).length > 0) {
         throw new Error("Empty feed");
       }
 
       // Keep already loaded full articles across refreshes.
-      if (state.data) {
-        const old = new Map(state.data.items.map((it) => [it.id, it]));
+      if (fs.data) {
+        const old = new Map(fs.data.items.map((it) => [it.id, it]));
         data.items.forEach((it) => {
           const prev = old.get(it.id);
           if (!prev) return;
@@ -1996,37 +2264,39 @@
 
       // Put back article text saved on the phone, then drop saved hidden and
       // read marks for stories that left the feed.
-      applyPhoneArticles(data.items);
+      applyPhoneArticles(data.items, fs);
       const present = new Set(data.items.map((i) => i.id));
-      for (const id of [...state.deleted]) if (!present.has(id)) state.deleted.delete(id);
-      for (const id of [...state.read]) if (!present.has(id)) state.read.delete(id);
-      data.items = data.items.filter((it) => !state.deleted.has(it.id));
-      state.data = data;
-      invalidateItems();
-      saveFeedCache(data);
+      for (const id of [...fs.deleted]) if (!present.has(id)) fs.deleted.delete(id);
+      for (const id of [...fs.read]) if (!present.has(id)) fs.read.delete(id);
+      data.items = data.items.filter((it) => !fs.deleted.has(it.id));
+      fs.data = data;
+      fs.loadedAt = Date.now();
+      invalidateItems(false, fs);
+      saveFeedCache(data, fs);
 
       // Count stories that were published since the last visit or the last refresh.
-      const seenBefore = state.lastSeen;
+      const seenBefore = fs.lastSeen;
       if (seenBefore) {
         let fresh = 0;
         for (const it of data.items) {
-          if (it.timestamp && it.timestamp > seenBefore && !state.deleted.has(it.id)) fresh++;
+          if (it.timestamp && it.timestamp > seenBefore && !fs.deleted.has(it.id)) fresh++;
         }
-        state.newCount = fresh;
+        fs.newCount = fresh;
       } else {
-        state.newCount = 0;
+        fs.newCount = 0;
       }
-      state.lastSeen = Date.now();
-      saveSeenLocal();
+      fs.lastSeen = Date.now();
+      saveSeenLocal(fs);
+      if (!isActive()) return;
       updateNewPill();
 
       // Stay on the same story after a refresh, if it still exists.
       if (prevItem) {
         const items = currentItems();
         const i = items.findIndex((it) => it.id === prevItem.id);
-        state.index = i >= 0 ? i : Math.min(state.index, Math.max(0, items.length - 1));
+        fs.index = i >= 0 ? i : Math.min(fs.index, Math.max(0, items.length - 1));
       } else {
-        state.index = Math.min(state.index, Math.max(0, currentItems().length - 1));
+        fs.index = Math.min(fs.index, Math.max(0, currentItems().length - 1));
       }
 
       updateHeader();
@@ -2041,9 +2311,9 @@
         // counter of the story on screen in step with the tab counts.
         const idxEl = openStoryEl.querySelector(".story-index");
         const list = currentItems();
-        if (idxEl && list.length) idxEl.textContent = (state.index + 1) + " / " + list.length;
+        if (idxEl && list.length) idxEl.textContent = (fs.index + 1) + " / " + list.length;
       } else {
-        state.expanded = false;
+        fs.expanded = false;
         renderDeck();
       }
     } catch (err) {
@@ -2051,9 +2321,10 @@
       // short network drop). After a slow timeout, show the message at once.
       const fastFail = Date.now() - startedAt < 8000;
       if (!hadData && !force && !attempt && fastFail) {
-        setTimeout(() => { if (!state.data) load(false, 1); }, 800);
+        setTimeout(() => { if (!fs.data) loadFor(feedId, false, 1); }, 800);
       } else if (!hadData) {
         report("feed_fail");
+        if (!isActive()) return;
         feedEl.textContent = "";
         const box = document.createElement("div");
         box.className = "deck-state";
@@ -2066,15 +2337,19 @@
         feedEl.appendChild(box);
       } else if (force) {
         report("feed_fail");
-        toast("Refresh failed. Try again in a moment.");
+        if (isActive()) toast("Refresh failed. Try again in a moment.");
       }
     } finally {
-      state.loading = false;
-      if (!silent) {
+      fs.loading = false;
+      if (isActive()) {
         refreshBtn.disabled = false;
         refreshBtn.classList.remove("spinning");
       }
     }
+  }
+
+  function load(force, attempt, silent) {
+    return loadFor(state.id, force, attempt, silent);
   }
 
   /* ===== Events ===== */
@@ -2156,8 +2431,8 @@
       return;
     }
     if (!infoSheet.hidden) return;
-    if (e.key === "ArrowLeft") { e.preventDefault(); goDir(-1); }
-    else if (e.key === "ArrowRight") { e.preventDefault(); goDir(1); }
+    if (e.key === "ArrowLeft") { e.preventDefault(); switchFeed(FEED_ORDER[FEED_ORDER.indexOf(state.id) - 1]); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); switchFeed(FEED_ORDER[FEED_ORDER.indexOf(state.id) + 1]); }
     else if (e.key === "ArrowUp") { e.preventDefault(); goDir(1); }
     else if (e.key === "ArrowDown") { e.preventDefault(); goDir(-1); }
   });
@@ -2187,12 +2462,13 @@
     try { history.replaceState(null, ""); } catch (e) { /* history is optional */ }
   }
 
-  loadStore();
+  loadAllStores();
   applyFontScale();
+  updateHeader();
+  renderFeedSwitch();
   syncHudHeight();
-  if (restoreFeedCache()) {
-    // Show the last feed at once, then quietly get the newest stories.
-    updateHeader();
+  if (restoreFeedCache(FEEDS.game)) {
+    // Show the last gaming feed at once, then quietly get the newest stories.
     renderTabs();
     renderDeck();
     load(false, 0, true);

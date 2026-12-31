@@ -3,8 +3,8 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const zlib = require("zlib");
-const FEEDS = require("./feeds");
-const { classify, isHiddenSwitch2Exclusive, isSportsOrRacing } = require("./classify");
+const { gameFeeds, aiFeeds } = require("./feeds");
+const { classify, classifyAi, isAiRelevant, isHiddenSwitch2Exclusive, isSportsOrRacing } = require("./classify");
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, "public");
@@ -13,11 +13,23 @@ const NEWS_WINDOW_H = 72;
 const DEAL_WINDOW_H = 168;
 const MAX_PER_FEED = 14;
 const MAX_ITEMS = 120;
+const AI_MAX_PER_FEED = 10;
+const AI_NEWS_WINDOW_H = 72;
+const AI_DEAL_WINDOW_H = 168;
 const ENRICH_CONCURRENCY = 10;
 const MAX_CONTENT_CHARS = 12000;
 
-let cache = { time: 0, data: null };
-let inflight = null;
+const FEED_IDS = ["game", "ai"];
+const FEED_SETTINGS = {
+  game: { list: gameFeeds, maxPerFeed: MAX_PER_FEED, newsWindowH: NEWS_WINDOW_H, dealWindowH: DEAL_WINDOW_H },
+  ai: { list: aiFeeds, maxPerFeed: AI_MAX_PER_FEED, newsWindowH: AI_NEWS_WINDOW_H, dealWindowH: AI_DEAL_WINDOW_H }
+};
+// Each feed has its own cache, in-flight refresh, light JSON and compressed copies.
+const feedsState = {
+  game: { cache: { time: 0, data: null }, inflight: null, light: { data: null, json: "" }, compressed: { json: "", br: null, gzip: null, quality: 4 } },
+  ai: { cache: { time: 0, data: null }, inflight: null, light: { data: null, json: "" }, compressed: { json: "", br: null, gzip: null, quality: 4 } }
+};
+function feedIdOf(v) { return v === "ai" ? "ai" : "game"; }
 
 // Full article text and lead image, kept between refreshes so the page opens fast.
 const articleCache = new Map(); // link -> { content, image }
@@ -416,6 +428,7 @@ function parseFeed(xml, feed) {
       author: cleanAuthor(tagText(block, "dc:creator") || tagText(block, "author")),
       source: feed.name,
       sourceTopic: feed.topic,
+      aiOnly: !!feed.aiOnly,
       kind: feed.kind
     });
   }
@@ -769,7 +782,7 @@ function applyArticle(item, details, fromReader) {
   if ((item.content || "").length >= 500) item.full = true;
   if (!!item.full !== wasFull) changed = true;
   // The light feed JSON is reused; rebuild it when an image or full flag grows.
-  if (changed) lightJsonCache = { data: null, json: "" };
+  if (changed) invalidateLightJson();
   return changed;
 }
 
@@ -841,6 +854,21 @@ function absoluteUrl(u, base) {
   try { return new URL(u, base).toString(); } catch { return u; }
 }
 
+// The light JSON for both feeds is rebuilt when an image or full flag changes.
+function invalidateLightJson() {
+  for (const id of FEED_IDS) feedsState[id].light = { data: null, json: "" };
+}
+
+// Only images of current stories in either feed may go through /api/img.
+function rebuildAllowedImages() {
+  allowedImages.clear();
+  for (const id of FEED_IDS) {
+    const data = feedsState[id].cache.data;
+    if (!data) continue;
+    for (const it of data.items) if (it.image) allowedImages.add(it.image);
+  }
+}
+
 async function enrichAll(items) {
   const queue = items.filter((it) => it.kind !== "deal");
   let index = 0;
@@ -856,7 +884,8 @@ async function enrichAll(items) {
   await Promise.all(workers);
 }
 
-function buildFeed(allItems) {
+function buildFeed(allItems, feedId) {
+  const cfg = FEED_SETTINGS[feedId];
   const now = Date.now();
   const seenLinks = new Set();
   const seenTitles = new Set();
@@ -864,18 +893,24 @@ function buildFeed(allItems) {
   const keptNewsTokens = [];
   let hiddenSwitch2 = 0;
   let hiddenSports = 0;
+  let hiddenNotAi = 0;
 
   // newest first
   allItems.sort((a, b) => (b._ts || 0) - (a._ts || 0));
 
   const perFeed = new Map();
   for (const it of allItems) {
-    const windowH = it.kind === "deal" ? DEAL_WINDOW_H : NEWS_WINDOW_H;
+    const windowH = it.kind === "deal" ? cfg.dealWindowH : cfg.newsWindowH;
     if (it._ts && now - it._ts > windowH * 3600 * 1000) continue;
 
     const text = `${it.title}\n${it.summary}`;
-    if (isSportsOrRacing(text)) { hiddenSports++; continue; }
-    if (isHiddenSwitch2Exclusive(text, it.categories)) { hiddenSwitch2++; continue; }
+    if (feedId === "game") {
+      if (isSportsOrRacing(text)) { hiddenSports++; continue; }
+      if (isHiddenSwitch2Exclusive(text, it.categories)) { hiddenSwitch2++; continue; }
+    } else if (it.aiOnly && !isAiRelevant(text)) {
+      hiddenNotAi++;
+      continue;
+    }
 
     const linkKey = normalizeLink(it.link);
     // Only safe web links go into the feed and into the "Open on" button.
@@ -890,14 +925,16 @@ function buildFeed(allItems) {
     }
 
     const count = perFeed.get(it.source) || 0;
-    if (count >= MAX_PER_FEED) continue;
+    if (count >= cfg.maxPerFeed) continue;
 
     seenLinks.add(linkKey);
     if (titleKey.length > 15) seenTitles.add(titleKey);
     perFeed.set(it.source, count + 1);
     if (tokens) keptNewsTokens.push(tokens);
 
-    const tags = classify(it, { topic: it.sourceTopic, kind: it.kind });
+    const tags = feedId === "ai"
+      ? classifyAi(it, { topic: it.sourceTopic, kind: it.kind })
+      : classify(it, { topic: it.sourceTopic, kind: it.kind });
     kept.push({
       video: isVideoLink(linkKey),
       id: crypto.createHash("sha1").update(linkKey).digest("hex").slice(0, 12),
@@ -917,7 +954,7 @@ function buildFeed(allItems) {
     if (kept.length >= MAX_ITEMS) break;
   }
 
-  return { items: kept, hiddenSwitch2, hiddenSports };
+  return { items: kept, hiddenSwitch2, hiddenSports, hiddenNotAi };
 }
 
 // Small error counts sent by the page, same key list as site/worker.js.
@@ -929,28 +966,31 @@ function noteClientError(k) {
 }
 
 // Serialize the light feed once per refresh, not on every /api/news hit.
-let lightJsonCache = { data: null, json: "" };
-function lightFeedJson(data) {
-  if (lightJsonCache.data === data) return lightJsonCache.json;
+function lightFeedJson(feedId, data) {
+  const fs = feedsState[feedId];
+  if (fs.light.data === data) return fs.light.json;
   const light = {
     generatedAt: data.generatedAt,
-    hiddenSwitch2: data.hiddenSwitch2,
-    hiddenSports: data.hiddenSports,
+    hiddenSwitch2: data.hiddenSwitch2 || 0,
+    hiddenSports: data.hiddenSports || 0,
+    hiddenNotAi: data.hiddenNotAi || 0,
     sources: data.sources,
     items: data.items.map((it) => Object.assign({}, it, { content: "" }))
   };
-  lightJsonCache = { data, json: JSON.stringify(light) };
-  return lightJsonCache.json;
+  fs.light = { data, json: JSON.stringify(light) };
+  return fs.light.json;
 }
 
-async function refresh() {
-  if (inflight) return inflight;
-  inflight = (async () => {
-    const results = await Promise.allSettled(FEEDS.map(fetchFeed));
+async function refresh(feedId) {
+  const fs = feedsState[feedId];
+  const cfg = FEED_SETTINGS[feedId];
+  if (fs.inflight) return fs.inflight;
+  fs.inflight = (async () => {
+    const results = await Promise.allSettled(cfg.list.map(fetchFeed));
     const all = [];
     const sources = [];
     results.forEach((r, i) => {
-      const feed = FEEDS[i];
+      const feed = cfg.list[i];
       if (r.status === "fulfilled") {
         sources.push({ name: feed.name, count: r.value.length, ok: true });
         for (const it of r.value) {
@@ -963,16 +1003,16 @@ async function refresh() {
         sources.push({ name: feed.name, count: 0, ok: false, error: String(r.reason && r.reason.message || r.reason) });
       }
     });
-    const built = buildFeed(all);
+    const built = buildFeed(all, feedId);
     // If every feed failed or gave nothing, keep the last good feed.
-    if (built.items.length === 0 && cache.data && cache.data.items.length) {
-      cache.time = Date.now() - CACHE_TTL_MS + 60 * 1000; // try again in a minute
-      inflight = null;
-      return cache.data;
+    if (built.items.length === 0 && fs.cache.data && fs.cache.data.items.length) {
+      fs.cache.time = Date.now() - CACHE_TTL_MS + 60 * 1000; // try again in a minute
+      fs.inflight = null;
+      return fs.cache.data;
     }
     // Never cache or return an empty feed when there is no previous one.
     if (built.items.length === 0) {
-      inflight = null;
+      fs.inflight = null;
       throw new Error("No stories available");
     }
     const data = {
@@ -980,35 +1020,53 @@ async function refresh() {
       items: built.items,
       hiddenSwitch2: built.hiddenSwitch2,
       hiddenSports: built.hiddenSports,
+      hiddenNotAi: built.hiddenNotAi,
       sources
     };
-    allowedImages.clear();
-    for (const it of built.items) if (it.image) allowedImages.add(it.image);
     // Answer at once with the feed. Full articles and missing images fill in
     // from the background, so the first page never waits for them.
-    cache = { time: Date.now(), data };
-    inflight = null;
+    fs.cache = { time: Date.now(), data };
+    fs.inflight = null;
+    rebuildAllowedImages();
     enrichAll(built.items).catch(() => {});
     warmTopImages(built.items).catch(() => {});
     return data;
   })();
   try {
-    return await inflight;
+    return await fs.inflight;
   } catch (err) {
-    inflight = null;
+    fs.inflight = null;
     throw err;
   }
 }
 
-async function getNews(force) {
-  if (!force && cache.data && Date.now() - cache.time < CACHE_TTL_MS) return cache.data;
+async function getNews(feedId, force) {
+  const fs = feedsState[feedId];
+  if (!force && fs.cache.data && Date.now() - fs.cache.time < CACHE_TTL_MS) return fs.cache.data;
   // An older cached feed (under 1 hour) is sent at once and refreshed in the
   // background, so a visitor never waits for all the feeds to load.
-  if (!force && cache.data && Date.now() - cache.time < 60 * 60 * 1000) {
-    refresh().catch(() => {});
-    return cache.data;
+  if (!force && fs.cache.data && Date.now() - fs.cache.time < 60 * 60 * 1000) {
+    refresh(feedId).catch(() => {});
+    return fs.cache.data;
   }
-  return refresh();
+  return refresh(feedId);
+}
+
+// Find a story by id in either feed. On a cold start, load the feeds first.
+async function findStoryForArticle(id) {
+  for (const fid of FEED_IDS) {
+    const data = feedsState[fid].cache.data;
+    const item = data && data.items.find((it) => it.id === id);
+    if (item) return item;
+  }
+  for (const fid of FEED_IDS) {
+    try {
+      const data = await getNews(fid, false);
+      const item = data.items.find((it) => it.id === id);
+      if (item) return item;
+    } catch { /* try the next feed */ }
+  }
+  return null;
 }
 
 const MIME = {
@@ -1028,7 +1086,6 @@ const MIME = {
 // Static files are small. Keep the bytes and the compressed copies in memory,
 // and re-read only when the file changes. This matches public/_headers.
 const staticCache = new Map();
-const newsCompressed = { json: "", br: null, gzip: null, quality: 4 };
 const COMPRESS_MIN = 512;
 async function loadStatic(filePath) {
   const st = await fs.promises.stat(filePath);
@@ -1106,20 +1163,21 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (url.pathname === "/api/news") {
+      const feedId = feedIdOf(url.searchParams.get("feed"));
       const force = url.searchParams.get("refresh") === "1";
-      const data = await getNews(force);
+      const data = await getNews(feedId, force);
       // Keep the feed light: article text loads from /api/article. The JSON
       // and its compressed copies are reused until the next feed refresh.
-      const json = lightFeedJson(data);
-      if (newsCompressed.json !== json) { newsCompressed.json = json; newsCompressed.br = null; newsCompressed.gzip = null; }
-      sendJson(req, res, 200, json, newsCompressed);
+      const json = lightFeedJson(feedId, data);
+      const comp = feedsState[feedId].compressed;
+      if (comp.json !== json) { comp.json = json; comp.br = null; comp.gzip = null; }
+      sendJson(req, res, 200, json, comp);
       return;
     }
 
     if (url.pathname === "/api/article") {
       const id = url.searchParams.get("id") || "";
-      const data = await getNews(false);
-      const item = data.items.find((it) => it.id === id);
+      const item = id ? await findStoryForArticle(id) : null;
       if (!item) {
         sendJson(req, res, 404, { error: "Story not found" });
         return;
@@ -1166,15 +1224,18 @@ const server = http.createServer(async (req, res) => {
         // The page sends the story id with the image request, so allow it when
         // the picture comes from the same site as the story link.
         const sid = url.searchParams.get("id") || "";
-        if (sid && cache.data) {
-          const story = (cache.data.items || []).find((it) => it.id === sid);
-          if (story && /^https?:\/\//i.test(story.link)) {
+        if (sid) {
+          for (const fid of FEED_IDS) {
+            const data = feedsState[fid].cache.data;
+            const story = data && (data.items || []).find((it) => it.id === sid);
+            if (!story || !/^https?:\/\//i.test(story.link)) continue;
             try {
               const base = (h) => h.toLowerCase().replace(/^www\./, "").split(".").slice(-2).join(".");
               const sh = base(new URL(story.link).hostname);
               const ih = base(new URL(u).hostname);
               if (sh && ih && sh === ih) allowedImages.add(u);
             } catch { /* keep the 404 below */ }
+            break;
           }
         }
       }
@@ -1230,17 +1291,47 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === "/api/health") {
       try {
-        const data = await getNews(false);
-        const failed = (data.sources || []).filter((s) => !s.ok);
-        const ok = failed.length === 0 && (data.items || []).length > 0;
-        sendJson(req, res, ok ? 200 : 503, {
+        const flatSources = [];
+        const failedNames = [];
+        const feedsOut = {};
+        let ok = true;
+        let stories = 0;
+        let generatedAt = "";
+        let lastError = "";
+        for (const fid of FEED_IDS) {
+          try {
+            const data = await getNews(fid, false);
+            const failed = (data.sources || []).filter((s) => !s.ok);
+            const feedOk = failed.length === 0 && (data.items || []).length > 0;
+            if (!feedOk) ok = false;
+            stories += (data.items || []).length;
+            if (data.generatedAt && (!generatedAt || data.generatedAt > generatedAt)) generatedAt = data.generatedAt;
+            for (const s of data.sources || []) flatSources.push({ name: s.name, ok: s.ok, count: s.count, feed: fid });
+            for (const s of failed) failedNames.push(s.name);
+            feedsOut[fid] = {
+              ok: feedOk,
+              generatedAt: data.generatedAt,
+              stories: (data.items || []).length,
+              sources: (data.sources || []).map((s) => ({ name: s.name, ok: s.ok, count: s.count })),
+              failed: failed.map((s) => s.name)
+            };
+          } catch (err) {
+            ok = false;
+            lastError = String(err && err.message || err);
+            feedsOut[fid] = { ok: false, error: lastError, stories: 0, sources: [], failed: [] };
+          }
+        }
+        const payload = {
           ok,
-          generatedAt: data.generatedAt,
-          stories: (data.items || []).length,
-          sources: (data.sources || []).map((s) => ({ name: s.name, ok: s.ok, count: s.count })),
-          failed: failed.map((s) => s.name),
-          client: Object.assign({}, clientErrors)
-        });
+          generatedAt,
+          stories,
+          sources: flatSources,
+          failed: failedNames,
+          client: Object.assign({}, clientErrors),
+          feeds: feedsOut
+        };
+        if (!ok && lastError) payload.error = lastError;
+        sendJson(req, res, ok ? 200 : 503, payload);
       } catch (err) {
         sendJson(req, res, 503, { ok: false, error: String(err && err.message || err) });
       }
@@ -1279,8 +1370,8 @@ const server = http.createServer(async (req, res) => {
       "Last-Modified": new Date(entry.mtimeMs).toUTCString(),
       "X-Content-Type-Options": "nosniff"
     };
-    if (relPath === "index.html" && cache.data && cache.data.items) {
-      const link = firstStoryImageLink(cache.data.items);
+    if (relPath === "index.html" && feedsState.game.cache.data && feedsState.game.cache.data.items) {
+      const link = firstStoryImageLink(feedsState.game.cache.data.items);
       if (link) staticHeaders["Link"] = link;
     }
     const inm = req.headers["if-none-match"];
@@ -1305,8 +1396,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`Daily gaming newsfeed running at http://localhost:${PORT}`);
-  // Load the feed and warm the first pictures at once, so the first visitor
-  // after a server start does not wait for all 18 feeds.
-  refresh().catch(() => {});
+  console.log(`Daily feeds running at http://localhost:${PORT}`);
+  // Load the gaming feed and warm the first pictures at once, so the first
+  // visitor after a server start does not wait for all 18 feeds.
+  refresh("game").catch(() => {});
 });

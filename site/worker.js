@@ -22,6 +22,33 @@ const FEEDS = [
   { name: "GG.deals Freebies", url: "https://gg.deals/us/news/freebies/feed/", kind: "deal", topic: "deals" }
 ];
 
+// AI feed sources (same list as aiFeeds in feeds.js). topic: cheap, pricing,
+// agents, apps. aiOnly: keep only AI stories from general tech feeds.
+const AI_FEEDS = [
+  { name: "Hugging Face Blog", url: "https://huggingface.co/blog/feed.xml", kind: "news", topic: "cheap" },
+  { name: "The Decoder", url: "https://the-decoder.com/feed/", kind: "news", topic: "cheap", aiOnly: true },
+  { name: "TLDR AI", url: "https://tldr.tech/api/rss/ai", kind: "news", topic: "cheap" },
+  { name: "OpenAI News", url: "https://openai.com/news/rss.xml", kind: "news", topic: "cheap" },
+  { name: "Google AI Blog", url: "https://blog.google/technology/ai/rss/", kind: "news", topic: "cheap" },
+  { name: "The Rundown AI", url: "https://www.therundown.ai/feed", kind: "news", topic: "cheap", aiOnly: true },
+  { name: "Ars Technica AI", url: "https://arstechnica.com/ai/feed/", kind: "news", topic: "cheap" },
+  { name: "The Register AI/ML", url: "https://www.theregister.com/software/ai_ml/headlines.atom", kind: "news", topic: "cheap" },
+  { name: "TechCrunch AI", url: "https://feeds.feedburner.com/TechCrunch/AI", kind: "news", topic: "cheap", aiOnly: true },
+  { name: "Vercel Blog", url: "https://vercel.com/blog/rss.xml", kind: "news", topic: "pricing", aiOnly: true },
+  { name: "Vercel Changelog", url: "https://vercel.com/changelog/rss.xml", kind: "news", topic: "pricing", aiOnly: true },
+  { name: "Freebuff Blog", url: "https://www.freebuff.com/blog/rss.xml", kind: "news", topic: "pricing" },
+  { name: "Product Hunt", url: "https://www.producthunt.com/feed", kind: "news", topic: "pricing", aiOnly: true },
+  { name: "Slickdeals AI deals", url: "https://www.slickdeals.net/newsearch.php?rss=1&q=ai", kind: "deal", topic: "pricing", aiOnly: true },
+  { name: "Simon Willison's Weblog", url: "https://simonwillison.net/atom/everything/", kind: "news", topic: "agents", aiOnly: true },
+  { name: "GitHub Blog AI & ML", url: "https://github.blog/ai-and-ml/feed/", kind: "news", topic: "agents" },
+  { name: "GitHub Changelog", url: "https://github.blog/changelog/feed/", kind: "news", topic: "agents", aiOnly: true },
+  { name: "Zed Blog", url: "https://zed.dev/blog.rss", kind: "news", topic: "agents", aiOnly: true },
+  { name: "Latent Space", url: "https://www.latent.space/feed", kind: "news", topic: "agents", aiOnly: true },
+  { name: "JetBrains AI Blog", url: "https://blog.jetbrains.com/ai/feed/", kind: "news", topic: "agents" },
+  { name: "Android Authority", url: "https://www.androidauthority.com/feed/", kind: "news", topic: "apps", aiOnly: true },
+  { name: "9to5Google", url: "https://9to5google.com/feed/", kind: "news", topic: "apps", aiOnly: true }
+];
+
 /* ===== Filtering and grouping rules (same as classify.js) ===== */
 
 const POKEMON_RE = /pok[eé]mon|pikachu|eevee|charizard|mewtwo|lucario|pok[eé]ball|pokemon\b/i;
@@ -110,6 +137,38 @@ function classify(item, feed) {
   return [...tags];
 }
 
+/* ===== AI feed rules (same as classify.js) ===== */
+
+const AI_RE = new RegExp(
+  [
+    "\\bai\\b", "\\ba\\.i\\.", "artificial intelligence", "world models?", "\\bllms?\\b", "\\bgpt[\\w.-]*\\b", "chatgpt",
+    "openai", "claude", "anthropic", "gemini", "deepseek", "qwen", "llama", "mistral", "grok",
+    "copilot", "cursor", "windsurf", "aider", "cline", "openhands", "codex", "coding agents?",
+    "vibe coding", "agent harness", "ai agents?", "open[- ]weights?", "hugging face",
+    "model context protocol", "\\bmcp\\b", "prompt engineering", "freebuff"
+  ].join("|"),
+  "i"
+);
+const AI_CHEAP_RE = /\bcheap(est)?\b|\blow[- ]cost\b|\baffordable\b|\bfree models?\b|\bopen[- ]weights?\b|\bopen[- ]source (ai )?models?\b|deepseek|qwen|llama|mistral|gemini flash|gpt-oss|\bmini\b|\bnano\b|price[- ]to[- ]performance|cost per token|\bbenchmarks?\b/i;
+const AI_PRICING_RE = /\bpricing\b|\bprices?\b|\bprice cuts?\b|\bper token\b|token cost|\bdeals?\b|\bdiscounts?\b|\b\d{1,2}\s*%\s*off\b|\bcoupons?\b|\bpromos?\b|\bpromotions?\b|\bfree credits?\b|\bfree tier\b|\bcredits\b|\bgiveaways?\b|\bfree trials?\b|\bcheaper than\b|\$/i;
+const AI_AGENTS_RE = /\bagents?\b|\bagentic\b|copilot|cursor|windsurf|aider|cline|openhands|codex|claude code|gemini cli|coding agents?|harness|\bvibe coding\b|ai pair programmer|\bmcp\b|\bcli\b/i;
+const AI_APPS_RE = /android app|\bapk\b|play store|\bweb apps?\b|no[- ]code|low[- ]code|app builder|build an app|for beginners|\btutorials?\b|how to build|without code/i;
+
+function isAiRelevant(text) {
+  return AI_RE.test(String(text || ""));
+}
+
+function classifyAi(item, feed) {
+  const hay = `${item.title || ""}\n${item.summary || ""}`;
+  const tags = new Set();
+  if (feed.topic === "cheap" || AI_CHEAP_RE.test(hay)) tags.add("cheap");
+  if (feed.topic === "pricing" || item.kind === "deal" || AI_PRICING_RE.test(hay)) tags.add("pricing");
+  if (feed.topic === "agents" || AI_AGENTS_RE.test(hay)) tags.add("agents");
+  if (feed.topic === "apps" || AI_APPS_RE.test(hay)) tags.add("apps");
+  if (tags.size === 0) tags.add(feed.topic || "cheap");
+  return [...tags];
+}
+
 /* ===== Settings ===== */
 
 const CACHE_TTL_MS = 10 * 60 * 1000;
@@ -117,7 +176,22 @@ const NEWS_WINDOW_H = 72;
 const DEAL_WINDOW_H = 168;
 const MAX_PER_FEED = 14;
 const MAX_ITEMS = 120;
+const AI_MAX_PER_FEED = 10;
+const AI_NEWS_WINDOW_H = 72;
+const AI_DEAL_WINDOW_H = 168;
 const MAX_CONTENT_CHARS = 12000;
+
+const FEED_IDS = ["game", "ai"];
+const FEED_SETTINGS = {
+  game: { list: FEEDS, maxPerFeed: MAX_PER_FEED, newsWindowH: NEWS_WINDOW_H, dealWindowH: DEAL_WINDOW_H },
+  ai: { list: AI_FEEDS, maxPerFeed: AI_MAX_PER_FEED, newsWindowH: AI_NEWS_WINDOW_H, dealWindowH: AI_DEAL_WINDOW_H }
+};
+// One state per feed. Plain data only, never a Promise (see completeArticle).
+const feedsState = {
+  game: { memCache: { time: 0, data: null }, refreshing: false, light: { data: null, json: "" }, lastSources: [] },
+  ai: { memCache: { time: 0, data: null }, refreshing: false, light: { data: null, json: "" }, lastSources: [] }
+};
+function feedIdOf(v) { return v === "ai" ? "ai" : "game"; }
 // Whole /api/article work must finish inside the client 12 s timeout, so a
 // slow chain of reader services can never hang the sheet.
 const ARTICLE_BUDGET_MS = 10500;
@@ -125,8 +199,6 @@ const ARTICLE_BUDGET_MS = 10500;
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
-let memCache = { time: 0, data: null };
-let refreshing = false;
 const articleCache = new Map(); // link -> { content, image }
 // Keep the article cache from growing without bound. Evict the oldest entry
 // instead of clearing everything, so a busy day does not re-run readers.
@@ -193,6 +265,33 @@ async function rememberAllowedImage(ctx, u) {
     await caches.default.put(allowedImageKey(u), new Response("1", { headers: { "Cache-Control": "public, max-age=86400" } }));
   } catch { /* the allow-list in memory still works */ }
 }
+// Only images of current stories in either feed may go through /api/img.
+// Article-derived images (rememberAllowedImage) stay allowed through their
+// edge marker, so a rebuilt set never drops them.
+function rebuildAllowedImages() {
+  const next = new Set();
+  for (const id of FEED_IDS) {
+    const data = feedsState[id].memCache.data;
+    if (!data) continue;
+    for (const it of data.items) if (it.image) next.add(it.image);
+  }
+  allowedImages = next;
+}
+
+// The light JSON for both feeds is rebuilt when an image or full flag changes.
+function invalidateLightJson() {
+  for (const id of FEED_IDS) feedsState[id].light = { data: null, json: "" };
+}
+
+function findCachedStory(id) {
+  for (const fid of FEED_IDS) {
+    const data = feedsState[fid].memCache.data;
+    const item = data && data.items.find((it) => it.id === id);
+    if (item) return item;
+  }
+  return null;
+}
+
 async function isAllowedImage(u) {
   if (allowedImages.has(u)) return true;
   if (typeof caches === "undefined" || !caches.default) return false;
@@ -396,6 +495,7 @@ function parseFeed(xml, feed) {
       author: cleanAuthor(tagText(block, "dc:creator") || tagText(block, "author")),
       source: feed.name,
       sourceTopic: feed.topic,
+      aiOnly: !!feed.aiOnly,
       kind: feed.kind
     });
   }
@@ -719,7 +819,7 @@ function applyArticle(item, details, fromReader) {
   const readerText = fromReader || details.fromReader;
   if ((item.content || "").length >= 500 || (readerText && (details.content || "").length >= 150) || details.exact) item.full = true;
   // The light feed JSON is reused; rebuild it when an image or full flag grows.
-  if (item.image !== beforeImage || !!item.full !== beforeFull) lightJsonCache = { data: null, json: "" };
+  if (item.image !== beforeImage || !!item.full !== beforeFull) invalidateLightJson();
 }
 
 async function completeArticleOnce(item) {
@@ -792,7 +892,8 @@ function hashId(s) {
   return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0").slice(0, 4);
 }
 
-function buildFeed(allItems) {
+function buildFeed(allItems, feedId) {
+  const cfg = FEED_SETTINGS[feedId];
   const now = Date.now();
   const seenLinks = new Set();
   const seenTitles = new Set();
@@ -800,16 +901,22 @@ function buildFeed(allItems) {
   const keptNewsTokens = [];
   let hiddenSwitch2 = 0;
   let hiddenSports = 0;
+  let hiddenNotAi = 0;
 
   allItems.sort((a, b) => (b._ts || 0) - (a._ts || 0));
   const perFeed = new Map();
   for (const it of allItems) {
-    const windowH = it.kind === "deal" ? DEAL_WINDOW_H : NEWS_WINDOW_H;
+    const windowH = it.kind === "deal" ? cfg.dealWindowH : cfg.newsWindowH;
     if (it._ts && now - it._ts > windowH * 3600 * 1000) continue;
 
     const text = `${it.title}\n${it.summary}`;
-    if (isSportsOrRacing(text)) { hiddenSports++; continue; }
-    if (isHiddenSwitch2Exclusive(text, it.categories)) { hiddenSwitch2++; continue; }
+    if (feedId === "game") {
+      if (isSportsOrRacing(text)) { hiddenSports++; continue; }
+      if (isHiddenSwitch2Exclusive(text, it.categories)) { hiddenSwitch2++; continue; }
+    } else if (it.aiOnly && !isAiRelevant(text)) {
+      hiddenNotAi++;
+      continue;
+    }
 
     const linkKey = normalizeLink(it.link);
     // Only safe web links go into the feed and into the "Open on" button.
@@ -824,14 +931,16 @@ function buildFeed(allItems) {
     }
 
     const count = perFeed.get(it.source) || 0;
-    if (count >= MAX_PER_FEED) continue;
+    if (count >= cfg.maxPerFeed) continue;
 
     seenLinks.add(linkKey);
     if (titleKey.length > 15) seenTitles.add(titleKey);
     perFeed.set(it.source, count + 1);
     if (tokens) keptNewsTokens.push(tokens);
 
-    const tags = classify(it, { topic: it.sourceTopic, kind: it.kind });
+    const tags = feedId === "ai"
+      ? classifyAi(it, { topic: it.sourceTopic, kind: it.kind })
+      : classify(it, { topic: it.sourceTopic, kind: it.kind });
     kept.push({
       video: isVideoLink(linkKey),
       id: hashId(linkKey),
@@ -851,19 +960,20 @@ function buildFeed(allItems) {
     if (kept.length >= MAX_ITEMS) break;
   }
 
-  return { items: kept, hiddenSwitch2, hiddenSports };
+  return { items: kept, hiddenSwitch2, hiddenSports, hiddenNotAi };
 }
 
-let lastSources = [];
 
-async function refresh(ctx) {
+async function refresh(feedId, ctx) {
   // Each request does its own refresh. Do not share an in-flight Promise
   // between requests (see the note above completeArticle).
-  const results = await Promise.allSettled(FEEDS.map(fetchFeed));
+  const fs = feedsState[feedId];
+  const cfg = FEED_SETTINGS[feedId];
+  const results = await Promise.allSettled(cfg.list.map(fetchFeed));
   const all = [];
   const sources = [];
   results.forEach((r, i) => {
-    const feed = FEEDS[i];
+    const feed = cfg.list[i];
     if (r.status === "fulfilled") {
       sources.push({ name: feed.name, count: r.value.length, ok: true });
       for (const it of r.value) {
@@ -876,12 +986,12 @@ async function refresh(ctx) {
       sources.push({ name: feed.name, count: 0, ok: false, error: String(r.reason && r.reason.message || r.reason) });
     }
   });
-  lastSources = sources;
-  const built = buildFeed(all);
+  fs.lastSources = sources;
+  const built = buildFeed(all, feedId);
   // If every feed failed or gave nothing, keep the last good feed.
-  if (built.items.length === 0 && memCache.data && memCache.data.items.length) {
-    memCache.time = Date.now() - CACHE_TTL_MS + 60 * 1000; // try again in a minute
-    return memCache.data;
+  if (built.items.length === 0 && fs.memCache.data && fs.memCache.data.items.length) {
+    fs.memCache.time = Date.now() - CACHE_TTL_MS + 60 * 1000; // try again in a minute
+    return fs.memCache.data;
   }
   // Never cache or return an empty feed when there is no previous one.
   if (built.items.length === 0) {
@@ -892,16 +1002,16 @@ async function refresh(ctx) {
     items: built.items,
     hiddenSwitch2: built.hiddenSwitch2,
     hiddenSports: built.hiddenSports,
+    hiddenNotAi: built.hiddenNotAi,
     sources
   };
-  allowedImages = new Set();
-  for (const it of built.items) if (it.image) allowedImages.add(it.image);
-  memCache = { time: Date.now(), data };
+  fs.memCache = { time: Date.now(), data };
+  rebuildAllowedImages();
   // Keep the edge copy fresh too, so a new Worker instance answers at once.
   // Write it in the background so the refresh reply is not held up.
   if (typeof caches !== "undefined" && caches.default) {
     const put = caches.default.put(
-      FEED_CACHE_KEY,
+      feedCacheKey(feedId),
       new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=600" } })
     ).catch(() => {});
     if (ctx && ctx.waitUntil) { try { ctx.waitUntil(put); } catch { /* ignore */ } }
@@ -1042,6 +1152,7 @@ async function warmTopImages(items) {
 }
 
 const FEED_CACHE_KEY = "https://daily-game-feed.internal/news";
+function feedCacheKey(feedId) { return FEED_CACHE_KEY + ":" + feedId; }
 
 function articleEdgeKey(id) {
   return "https://daily-game-feed.internal/article/" + encodeURIComponent(id);
@@ -1078,66 +1189,68 @@ function writeArticleEdge(ctx, id, payload) {
 // The page does not need the long article text for every story. Send only the
 // list data; the full text loads from /api/article when a story is opened.
 // Serialize once per feed object, so warm hits do no mapping or JSON work.
-let lightJsonCache = { data: null, json: "" };
-function lightFeedJson(data) {
-  if (lightJsonCache.data === data) return lightJsonCache.json;
+function lightFeedJson(feedId, data) {
+  const fs = feedsState[feedId];
+  if (fs.light.data === data) return fs.light.json;
   const light = {
     generatedAt: data.generatedAt,
-    hiddenSwitch2: data.hiddenSwitch2,
-    hiddenSports: data.hiddenSports,
+    hiddenSwitch2: data.hiddenSwitch2 || 0,
+    hiddenSports: data.hiddenSports || 0,
+    hiddenNotAi: data.hiddenNotAi || 0,
     sources: data.sources,
     items: data.items.map((it) => Object.assign({}, it, { content: "" }))
   };
   const json = JSON.stringify(light);
-  lightJsonCache = { data, json };
+  fs.light = { data, json };
   return json;
 }
 
-function startBackgroundRefresh(ctx) {
-  if (!ctx || !ctx.waitUntil || refreshing) return;
-  refreshing = true;
+function startBackgroundRefresh(feedId, ctx) {
+  const fs = feedsState[feedId];
+  if (!ctx || !ctx.waitUntil || fs.refreshing) return;
+  fs.refreshing = true;
   try {
-    ctx.waitUntil(refresh(ctx).catch(() => {}).finally(() => { refreshing = false; }));
-  } catch { refreshing = false; }
+    ctx.waitUntil(refresh(feedId, ctx).catch(() => {}).finally(() => { fs.refreshing = false; }));
+  } catch { fs.refreshing = false; }
 }
 
-function useFeed(data) {
-  allowedImages = new Set();
-  for (const it of data.items) if (it.image) allowedImages.add(it.image);
+function useFeed(feedId, data) {
   const age = Math.max(0, Date.now() - Date.parse(data.generatedAt || 0));
-  memCache = { time: Date.now() - age, data };
+  feedsState[feedId].memCache = { time: Date.now() - age, data };
+  rebuildAllowedImages();
   return data;
 }
 
-async function getNews(force, ctx) {
+async function getNews(feedId, force, ctx) {
+  const fs = feedsState[feedId];
   const now = Date.now();
-  if (!force && memCache.data && now - memCache.time < CACHE_TTL_MS) return memCache.data;
+  if (!force && fs.memCache.data && now - fs.memCache.time < CACHE_TTL_MS) return fs.memCache.data;
   // An older cached feed (under 1 hour) is sent at once. It updates in the
   // background, so the page opens fast and no request waits for the feeds.
-  if (!force && memCache.data && now - memCache.time < 60 * 60 * 1000) {
-    startBackgroundRefresh(ctx);
-    return memCache.data;
+  if (!force && fs.memCache.data && now - fs.memCache.time < 60 * 60 * 1000) {
+    startBackgroundRefresh(feedId, ctx);
+    return fs.memCache.data;
   }
   if (!force && typeof caches !== "undefined" && caches.default) {
     try {
-      const hit = await caches.default.match(FEED_CACHE_KEY);
+      const hit = await caches.default.match(feedCacheKey(feedId));
       if (hit) {
         const data = await hit.json();
         const gen = data && Date.parse(data.generatedAt || 0);
         // Use the edge copy while it is under an hour old. If it passed the
         // 10 minute TTL, show it at once and refresh in the background.
         if (data && Array.isArray(data.items) && data.items.length && Number.isFinite(gen) && Date.now() - gen < 60 * 60 * 1000) {
-          useFeed(data);
-          if (Date.now() - gen >= CACHE_TTL_MS) startBackgroundRefresh(ctx);
+          useFeed(feedId, data);
+          if (Date.now() - gen >= CACHE_TTL_MS) startBackgroundRefresh(feedId, ctx);
           return data;
         }
       }
     } catch { /* cache is optional */ }
   }
   try {
-    return await refresh(ctx);
+    return await refresh(feedId, ctx);
   } catch (err) {
-    if (memCache.data) return memCache.data;
+    if (fs.memCache.data) return fs.memCache.data;
     throw err;
   }
 }
@@ -1154,8 +1267,9 @@ function json(obj, status = 200, extra = {}) {
 async function handleApi(request, url, ctx) {
   if (url.pathname === "/api/news") {
     try {
-      const data = await getNews(url.searchParams.get("refresh") === "1", ctx);
-      return new Response(lightFeedJson(data), {
+      const feedId = feedIdOf(url.searchParams.get("feed"));
+      const data = await getNews(feedId, url.searchParams.get("refresh") === "1", ctx);
+      return new Response(lightFeedJson(feedId, data), {
         headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }
       });
     } catch (err) {
@@ -1166,10 +1280,21 @@ async function handleApi(request, url, ctx) {
   if (url.pathname === "/api/article") {
     const id = url.searchParams.get("id") || "";
     if (!id) return json({ error: "Story not found" }, 404);
-    let data;
-    try { data = await getNews(false, ctx); } catch { return json({ error: "No news" }, 503); }
-    const item = data.items.find((it) => it.id === id);
-    if (!item) return json({ error: "Story not found" }, 404);
+    let item = findCachedStory(id);
+    let anyFeed = false;
+    for (const fid of FEED_IDS) if (feedsState[fid].memCache.data) anyFeed = true;
+    if (!item) {
+      // Cold start: let each feed load, then look in it.
+      for (const fid of FEED_IDS) {
+        try {
+          const data = await getNews(fid, false, ctx);
+          anyFeed = true;
+          const it = data.items.find((x) => x.id === id);
+          if (it) { item = it; break; }
+        } catch { /* try the next feed */ }
+      }
+    }
+    if (!item) return json({ error: anyFeed ? "Story not found" : "No news" }, anyFeed ? 404 : 503);
     // Already complete in this instance: answer at once.
     if (item.full && item.content) {
       return json({ id: item.id, content: item.content, image: item.image, full: true, ok: true });
@@ -1181,7 +1306,7 @@ async function handleApi(request, url, ctx) {
       if (edge.content && edge.content.length > (item.content || "").length + 40) item.content = edge.content;
       if (!item.image && edge.image) item.image = edge.image;
       if (edge.full) item.full = true;
-      if (item.image !== beforeImage || !!item.full !== beforeFull) lightJsonCache = { data: null, json: "" };
+      if (item.image !== beforeImage || !!item.full !== beforeFull) invalidateLightJson();
       if (item.image) await rememberAllowedImage(ctx, item.image);
       return json({ id: item.id, content: item.content, image: item.image, full: !!item.full, ok: !!(edge.ok || edge.full) });
     }
@@ -1194,18 +1319,49 @@ async function handleApi(request, url, ctx) {
   }
 
   if (url.pathname === "/api/health") {
-    // Quick status for uptime checkers: uses the cached feed and never waits for a refresh.
+    // Quick status for uptime checkers: uses the cached feeds and never waits for a refresh.
     try {
-      const data = await getNews(false, ctx);
-      const failed = data.sources.filter((s) => !s.ok);
-      return json({
-        ok: failed.length === 0 && data.items.length > 0,
-        generatedAt: data.generatedAt,
-        stories: data.items.length,
-        sources: data.sources.map((s) => ({ name: s.name, ok: s.ok, count: s.count })),
-        failed: failed.map((s) => s.name),
-        client: Object.assign({}, clientErrors)
-      }, failed.length === 0 && data.items.length > 0 ? 200 : 503);
+      const flatSources = [];
+      const failedNames = [];
+      const feedsOut = {};
+      let ok = true;
+      let stories = 0;
+      let generatedAt = "";
+      let lastError = "";
+      for (const fid of FEED_IDS) {
+        try {
+          const data = await getNews(fid, false, ctx);
+          const failed = data.sources.filter((s) => !s.ok);
+          const feedOk = failed.length === 0 && data.items.length > 0;
+          if (!feedOk) ok = false;
+          stories += data.items.length;
+          if (data.generatedAt && (!generatedAt || data.generatedAt > generatedAt)) generatedAt = data.generatedAt;
+          for (const s of data.sources) flatSources.push({ name: s.name, ok: s.ok, count: s.count, feed: fid });
+          for (const s of failed) failedNames.push(s.name);
+          feedsOut[fid] = {
+            ok: feedOk,
+            generatedAt: data.generatedAt,
+            stories: data.items.length,
+            sources: data.sources.map((s) => ({ name: s.name, ok: s.ok, count: s.count })),
+            failed: failed.map((s) => s.name)
+          };
+        } catch (err) {
+          ok = false;
+          lastError = String(err && err.message || err);
+          feedsOut[fid] = { ok: false, error: lastError, stories: 0, sources: [], failed: [] };
+        }
+      }
+      const payload = {
+        ok,
+        generatedAt,
+        stories,
+        sources: flatSources,
+        failed: failedNames,
+        client: Object.assign({}, clientErrors),
+        feeds: feedsOut
+      };
+      if (!ok && lastError) payload.error = lastError;
+      return json(payload, ok ? 200 : 503);
     } catch (err) {
       return json({ ok: false, error: String(err && err.message || err) }, 503);
     }
@@ -1248,23 +1404,22 @@ async function handleApi(request, url, ctx) {
       return new Response(edgeHit.buf, { headers: { "Content-Type": edgeHit.type, "Cache-Control": edgeHit.cc } });
     }
 
-    // A fresh worker may not have the feed in memory yet. Load it first so the
-    // image allow-list is filled.
+    // A fresh worker may not have the feeds in memory yet. Load them first so
+    // the image allow-list is filled.
     if (!(await isAllowedImage(u))) {
-      // Only fetch the feed when this Worker copy has none in memory. A stale
-      // cache still holds the allow-list, and article-derived pictures are
-      // handled by the story-id check below, so no heavy refresh is needed.
-      if (!memCache.data) {
-        try { await getNews(false, ctx); } catch { /* keep the 404 below */ }
+      for (const fid of FEED_IDS) {
+        if (feedsState[fid].memCache.data) continue;
+        try { await getNews(fid, false, ctx); } catch { /* keep the 404 below */ }
+        if (await isAllowedImage(u)) break;
       }
     }
     // A story without a feed picture can get one from its article page (for
     // example og:image). The page sends the story id with the image request, so
     // any Worker copy can allow it when the picture is from the same site as
     // the story link.
-    if (!(await isAllowedImage(u)) && memCache.data) {
+    if (!(await isAllowedImage(u))) {
       const sid = url.searchParams.get("id") || "";
-      const story = sid ? memCache.data.items.find((it) => it.id === sid) : null;
+      const story = sid ? findCachedStory(sid) : null;
       if (story && /^https?:\/\//i.test(story.link)) {
         try {
           const base = (h) => h.toLowerCase().replace(/^www\./, "").split(".").slice(-2).join(".");
@@ -1359,19 +1514,33 @@ async function handleApi(request, url, ctx) {
 // a Worker secret). Without that secret, the check only runs and logs.
 async function runHealthCheck(env) {
   const problems = [];
-  const data = await refresh();
-  const sources = lastSources.length ? lastSources : data.sources;
-  const failed = sources.filter((s) => !s.ok);
-  if (failed.length) {
-    problems.push("Feed failed: " + failed.map((s) => s.name + " (" + (s.error || "error") + ")").join(", "));
+  const failedAll = [];
+  let stories = 0;
+  for (const fid of FEED_IDS) {
+    const fs = feedsState[fid];
+    const label = fid === "ai" ? "AI feed" : "Game feed";
+    let data = null;
+    try {
+      data = await refresh(fid, null);
+    } catch (err) {
+      problems.push("Feed failed (" + label + "): " + String(err && err.message || err));
+      continue;
+    }
+    const sources = fs.lastSources.length ? fs.lastSources : data.sources;
+    const failed = sources.filter((s) => !s.ok);
+    if (failed.length) {
+      problems.push("Feed failed (" + label + "): " + failed.map((s) => s.name + " (" + (s.error || "error") + ")").join(", "));
+    }
+    if (data.items.length < 10) {
+      problems.push("Only " + data.items.length + " stories in the " + label);
+    }
+    stories += data.items.length;
+    for (const s of failed) failedAll.push(s.name);
   }
-  if (data.items.length < 10) {
-    problems.push("Only " + data.items.length + " stories in the feed");
-  }
-  const result = { at: new Date().toISOString(), stories: data.items.length, failed: failed.map((s) => s.name), problems };
+  const result = { at: new Date().toISOString(), stories, failed: failedAll, problems };
   const hook = env && env.ALERT_WEBHOOK_URL;
   if (problems.length && hook) {
-    const msg = "Daily Game Feed health check: " + problems.join(" | ");
+    const msg = "Daily Feed health check: " + problems.join(" | ");
     try {
       await fetch(hook, {
         method: "POST",
@@ -1392,15 +1561,16 @@ async function pageImagePreloadLink(request, res) {
   if (res.status !== 200) return "";
   const type = (res.headers.get("content-type") || "").toLowerCase();
   if (type && !type.includes("text/html")) return "";
-  let data = memCache.data;
+  // The gaming feed opens first, so its first story picture is preloaded.
+  let data = feedsState.game.memCache.data;
   if (!data && typeof caches !== "undefined" && caches.default) {
     try {
-      const hit = await caches.default.match(FEED_CACHE_KEY);
+      const hit = await caches.default.match(feedCacheKey("game"));
       if (hit) {
         const edge = await hit.json();
         const gen = edge && Date.parse(edge.generatedAt || 0);
         if (edge && Array.isArray(edge.items) && edge.items.length && Number.isFinite(gen) && Date.now() - gen < 60 * 60 * 1000) {
-          data = useFeed(edge);
+          data = useFeed("game", edge);
         }
       }
     } catch { /* cache is optional */ }

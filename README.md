@@ -1,15 +1,24 @@
-# Daily Game Feed
+# Daily Game Feed and Daily AI Feed
 
-A phone-first gaming news feed: a full-screen story deck on a white background.
-Tap a story to read the full article. Swipe for the next or previous story.
-Tabs: All, Anime & JRPG, Pokemon, Trending, Releases & Trailers, Deals, Saved, Coming soon.
+A phone-first two-feed news app: a full-screen story deck on a white background.
+Tap a story to read the full article. Swipe up or down for the next or previous story.
+Swipe left or right to change newsfeed (Gaming and AI). The feed pill and the arrow keys switch feeds too.
+
+- **Gaming** (Daily Game Feed, opens first): All, Anime & JRPG, Pokemon, Trending, Releases & Trailers, Deals, Saved, Coming soon.
+- **AI** (Daily AI Feed): All, Cheap & Strong, Pricing & Deals, Coding Agents, Apps & Beginner, Saved, Coming soon.
+
+Each feed keeps its own stories, tabs, saved list, read marks, hidden stories, muted sources,
+search, cached feed and phone article cache. Your text size is shared.
 
 ## What it does
 
-- 15 sources (10 news feeds, 5 deal feeds), refreshed every 10 minutes.
+- Gaming: 18 sources (13 news feeds, 5 deal feeds), refreshed every 10 minutes.
+- AI: 22 sources (21 news feeds, 1 deal feed): cheap and strong models, pricing and deals
+  (Vercel, Freebuff and others), coding agents for beginners, Android and web app tools, and
+  AI promotions. General tech sources keep only stories that talk about AI.
 - Hides Switch 2 exclusives (except Pokemon Winds and Waves) and sports/racing games.
 - Tap a story to open the full article. Tap the article to close it; the story turns grey.
-- Swipe up = next, down = previous, left = previous, right = next.
+- Swipe up = next story, down = previous story. Swipe left = next feed (Gaming to AI), right = previous feed on the AI feed (Gaming).
 - On the first story, pull down to refresh the feed.
 - Search button: find stories by title or source.
 - Save button: keeps a story in the Saved tab on this phone.
@@ -30,8 +39,8 @@ Tabs: All, Anime & JRPG, Pokemon, Trending, Releases & Trailers, Deals, Saved, C
 
 ## Files
 
-- `site/worker.js` — Cloudflare Worker version (serves the site, the API, and the daily health check).
-- `server.js`, `feeds.js`, `classify.js` — the same site as a small Node.js server.
+- `site/worker.js` — Cloudflare Worker version (serves the site, the API, and the daily health check for both feeds).
+- `server.js`, `feeds.js` (gaming and AI sources), `classify.js` (gaming and AI rules) — the same site as a small Node.js server.
 - `public/` — the page: `index.html`, `style.css`, `app.js`.
 - `wrangler.jsonc` — Cloudflare Worker settings (name, assets, daily cron trigger).
 - `qa/worker-test.mjs` — checks for a deployed Worker: `DGF_URL=https://... node qa/worker-test.mjs`.
@@ -60,7 +69,7 @@ Every push to `main` deploys the new version by itself.
 ## Health check and alerts
 
 The Worker has a daily cron trigger (06:00 UTC, see `wrangler.jsonc`). It reads every feed
-fresh. If a source fails or the feed has fewer than 10 stories, the cron run is marked as
+fresh in both newsfeeds. If a source fails or either feed has fewer than 10 stories, the cron run is marked as
 failed in the Cloudflare dashboard (Workers & Pages -> game-newsfeed -> Cron Events).
 
 To also get a message, add a Discord or Slack webhook URL as a Worker secret:

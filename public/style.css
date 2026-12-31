@@ -263,6 +263,48 @@ h1 {
 }
 .tab.active .count { background: rgba(255, 255, 255, 0.26); }
 
+/* Newsfeed switch: Gaming / AI */
+.feed-switch {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: fit-content;
+  margin: 0 0 8px;
+  padding: 3px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: #f6f5fb;
+  pointer-events: auto;
+}
+.feed-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+}
+.feed-btn .feed-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #c3bfd8;
+}
+.feed-btn:hover { color: var(--text); }
+.feed-btn.active {
+  background: #ffffff;
+  color: #4a2f9c;
+  box-shadow: 0 2px 7px rgba(30, 24, 70, 0.12);
+}
+.feed-btn.active .feed-dot { background: var(--accent); }
+
 /* ===== Story deck ===== */
 #feed {
   position: absolute;
@@ -436,6 +478,10 @@ h1 {
 .pill-trending { color: #0d5387; background: rgba(216, 238, 255, 0.96); border-color: rgba(43, 135, 200, 0.45); }
 .pill-releases, .pill-trailers { color: #0c6138; background: rgba(214, 246, 228, 0.96); border-color: rgba(34, 150, 95, 0.45); }
 .pill-deals { color: #8c1c50; background: rgba(255, 222, 237, 0.96); border-color: rgba(214, 79, 147, 0.45); }
+.pill-cheap { color: #0c6138; background: rgba(214, 246, 228, 0.96); border-color: rgba(34, 150, 95, 0.45); }
+.pill-pricing { color: #8c1c50; background: rgba(255, 222, 237, 0.96); border-color: rgba(214, 79, 147, 0.45); }
+.pill-agents { color: #4a2f9c; background: rgba(228, 218, 255, 0.96); border-color: rgba(122, 85, 230, 0.45); }
+.pill-apps { color: #0d5387; background: rgba(216, 238, 255, 0.96); border-color: rgba(43, 135, 200, 0.45); }
 .pill-read { color: #4c4a5e; background: rgba(232, 231, 239, 0.96); border-color: rgba(0, 0, 0, 0.14); }
 
 .story-title {
@@ -1156,7 +1202,7 @@ h1 {
   .info-card {
     animation: none !important;
   }
-  .story, .sheet, .toast, .swipe-chip, .refresh, .tab, .icon-btn, .card-actions button, .hide-btn, .read-more, .coming-row, .info-card, .deck-progress-fill {
+  .story, .sheet, .toast, .swipe-chip, .refresh, .tab, .icon-btn, .card-actions button, .hide-btn, .read-more, .coming-row, .info-card, .deck-progress-fill, .feed-btn {
     transition-duration: 0.01ms !important;
   }
 }

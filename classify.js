@@ -125,8 +125,75 @@ function classify(item, feed) {
   return [...tags];
 }
 
+/* ===== AI feed rules ===== */
+
+// Words that show a story is about AI. Word boundaries keep "hair", "said"
+// and "domain" out. Same rule in site/worker.js.
+const AI_RE = new RegExp(
+  [
+    "\\bai\\b",
+    "\\ba\\.i\\.",
+    "artificial intelligence",
+    "world models?",
+    "\\bllms?\\b",
+    "\\bgpt[\\w.-]*\\b",
+    "chatgpt",
+    "openai",
+    "claude",
+    "anthropic",
+    "gemini",
+    "deepseek",
+    "qwen",
+    "llama",
+    "mistral",
+    "grok",
+    "copilot",
+    "cursor",
+    "windsurf",
+    "aider",
+    "cline",
+    "openhands",
+    "codex",
+    "coding agents?",
+    "vibe coding",
+    "agent harness",
+    "ai agents?",
+    "open[- ]weights?",
+    "hugging face",
+    "model context protocol",
+    "\\bmcp\\b",
+    "prompt engineering",
+    "freebuff"
+  ].join("|"),
+  "i"
+);
+
+const AI_CHEAP_RE = /\bcheap(est)?\b|\blow[- ]cost\b|\baffordable\b|\bfree models?\b|\bopen[- ]weights?\b|\bopen[- ]source (ai )?models?\b|deepseek|qwen|llama|mistral|gemini flash|gpt-oss|\bmini\b|\bnano\b|price[- ]to[- ]performance|cost per token|\bbenchmarks?\b/i;
+const AI_PRICING_RE = /\bpricing\b|\bprices?\b|\bprice cuts?\b|\bper token\b|token cost|\bdeals?\b|\bdiscounts?\b|\b\d{1,2}\s*%\s*off\b|\bcoupons?\b|\bpromos?\b|\bpromotions?\b|\bfree credits?\b|\bfree tier\b|\bcredits\b|\bgiveaways?\b|\bfree trials?\b|\bcheaper than\b|\$/i;
+const AI_AGENTS_RE = /\bagents?\b|\bagentic\b|copilot|cursor|windsurf|aider|cline|openhands|codex|claude code|gemini cli|coding agents?|harness|\bvibe coding\b|ai pair programmer|\bmcp\b|\bcli\b/i;
+const AI_APPS_RE = /android app|\bapk\b|play store|\bweb apps?\b|no[- ]code|low[- ]code|app builder|build an app|for beginners|\btutorials?\b|how to build|without code/i;
+
+function isAiRelevant(text) {
+  return AI_RE.test(String(text || ""));
+}
+
+// Tags for the AI tabs: cheap, pricing, agents, apps.
+function classifyAi(item, feed) {
+  const hay = `${item.title || ""}\n${item.summary || ""}`;
+  const tags = new Set();
+  if (feed.topic === "cheap" || AI_CHEAP_RE.test(hay)) tags.add("cheap");
+  if (feed.topic === "pricing" || item.kind === "deal" || AI_PRICING_RE.test(hay)) tags.add("pricing");
+  if (feed.topic === "agents" || AI_AGENTS_RE.test(hay)) tags.add("agents");
+  if (feed.topic === "apps" || AI_APPS_RE.test(hay)) tags.add("apps");
+  if (tags.size === 0) tags.add(feed.topic || "cheap");
+  return [...tags];
+}
+
 module.exports = {
   classify,
+  classifyAi,
+  isAiRelevant,
+  AI_RE,
   isHiddenSwitch2Exclusive,
   isSportsOrRacing,
   isWindsOrWaves,
