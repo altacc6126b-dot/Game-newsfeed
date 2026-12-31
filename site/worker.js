@@ -997,22 +997,27 @@ async function refresh(feedId, ctx) {
   if (built.items.length === 0) {
     throw new Error("No stories available");
   }
+  // A partial feed (a source failed) stays in cache for 2 minutes only, then
+  // the next request tries again. A complete feed stays for the full TTL.
+  const anyFailed = sources.some((s) => !s.ok);
   const data = {
     generatedAt: new Date().toISOString(),
     items: built.items,
     hiddenSwitch2: built.hiddenSwitch2,
     hiddenSports: built.hiddenSports,
     hiddenNotAi: built.hiddenNotAi,
+    partial: anyFailed,
     sources
   };
-  fs.memCache = { time: Date.now(), data };
+  fs.memCache = { time: anyFailed ? Date.now() - CACHE_TTL_MS + 2 * 60 * 1000 : Date.now(), data };
   rebuildAllowedImages();
   // Keep the edge copy fresh too, so a new Worker instance answers at once.
-  // Write it in the background so the refresh reply is not held up.
+  // Write it in the background so the refresh reply is not held up. A partial
+  // feed gets a short edge lifetime, so other instances retry soon too.
   if (typeof caches !== "undefined" && caches.default) {
     const put = caches.default.put(
       feedCacheKey(feedId),
-      new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=600" } })
+      new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=" + (anyFailed ? 120 : 600) } })
     ).catch(() => {});
     if (ctx && ctx.waitUntil) { try { ctx.waitUntil(put); } catch { /* ignore */ } }
   }
@@ -1216,7 +1221,9 @@ function startBackgroundRefresh(feedId, ctx) {
 
 function useFeed(feedId, data) {
   const age = Math.max(0, Date.now() - Date.parse(data.generatedAt || 0));
-  feedsState[feedId].memCache = { time: Date.now() - age, data };
+  // A partial feed from the edge cache is retried after 2 minutes too.
+  const time = data.partial ? Date.now() - CACHE_TTL_MS + 2 * 60 * 1000 : Date.now() - age;
+  feedsState[feedId].memCache = { time, data };
   rebuildAllowedImages();
   return data;
 }

@@ -1015,17 +1015,21 @@ async function refresh(feedId) {
       fs.inflight = null;
       throw new Error("No stories available");
     }
+    // A partial feed (a source failed) stays in cache for 2 minutes only, then
+    // the next request tries again. A complete feed stays for the full TTL.
+    const anyFailed = sources.some((s) => !s.ok);
     const data = {
       generatedAt: new Date().toISOString(),
       items: built.items,
       hiddenSwitch2: built.hiddenSwitch2,
       hiddenSports: built.hiddenSports,
       hiddenNotAi: built.hiddenNotAi,
+      partial: anyFailed,
       sources
     };
     // Answer at once with the feed. Full articles and missing images fill in
     // from the background, so the first page never waits for them.
-    fs.cache = { time: Date.now(), data };
+    fs.cache = { time: anyFailed ? Date.now() - CACHE_TTL_MS + 2 * 60 * 1000 : Date.now(), data };
     fs.inflight = null;
     rebuildAllowedImages();
     enrichAll(built.items).catch(() => {});
