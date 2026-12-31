@@ -929,7 +929,23 @@
   // refreshes quietly in the background.
   function ensureFeed(feedId) {
     const fs = FEEDS[feedId];
-    if (!fs.data) { loadFor(feedId, false); return; }
+    if (!fs.data) {
+      // Show the feed saved on this phone at once, then get fresh stories quietly.
+      if (restoreFeedCache(fs)) {
+        if (activeFeedId === feedId) {
+          updateHeader();
+          tabsEl.textContent = "";
+          fs.tabEls.length = 0;
+          renderTabs();
+          renderDeck();
+          syncHudHeight();
+        }
+        loadFor(feedId, false, 0, true);
+        return;
+      }
+      loadFor(feedId, false);
+      return;
+    }
     const age = Date.now() - Date.parse(fs.data.generatedAt || 0);
     if (!Number.isFinite(age) || age > 10 * 60 * 1000) loadFor(feedId, false, 0, true);
   }
@@ -1753,8 +1769,13 @@
   function undoHide() {
     // The Undo button can still be visible after a feed switch, so act on the
     // feed that hid the story.
-    const fs = state;
-    const h = fs.lastHidden;
+    let fs = state;
+    let h = fs.lastHidden;
+    if (!h) {
+      for (const id of FEED_ORDER) {
+        if (FEEDS[id].lastHidden) { fs = FEEDS[id]; h = fs.lastHidden; break; }
+      }
+    }
     fs.lastHidden = null;
     if (!h || !FEEDS[h.feedId]) return;
     const target = FEEDS[h.feedId];

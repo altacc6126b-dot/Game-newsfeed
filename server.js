@@ -256,7 +256,12 @@ function decodeEntities(s) {
     ndash: "-", mdash: "-", lsquo: "'", rsquo: "'", ldquo: '"', rdquo: '"',
     hellip: "...", copy: "(c)", reg: "(R)", trade: "TM", eacute: "e", egrave: "e",
     aacute: "a", iacute: "i", oacute: "o", uacute: "u", ntilde: "n", ccedil: "c",
-    Eacute: "E", Egrave: "E", Aacute: "A", Oacute: "O", Uacute: "U"
+    Eacute: "E", Egrave: "E", Aacute: "A", Oacute: "O", Uacute: "U",
+    sect: "\u00a7", para: "\u00b6", middot: "\u00b7", bull: "\u2022", times: "\u00d7", divide: "\u00f7",
+    plusmn: "\u00b1", deg: "\u00b0", euro: "\u20ac", pound: "\u00a3", yen: "\u00a5", cent: "\u00a2",
+    laquo: "\u00ab", raquo: "\u00bb", frac12: "\u00bd", frac14: "\u00bc", frac34: "\u00be",
+    dagger: "\u2020", permil: "\u2030", larr: "\u2190", rarr: "\u2192", uarr: "\u2191", darr: "\u2193",
+    harr: "\u2194", shy: "", zwj: "", zwnj: "", thinsp: " ", ensp: " ", emsp: " "
   };
   return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]*);/gi, (m, code) => {
     if (code[0] === "#") {
@@ -275,17 +280,23 @@ function decodeEntities(s) {
 function stripHtml(html) {
   if (!html) return "";
   let s = String(html);
-  s = s.replace(/<(script|style|noscript)[^>]*>[\s\S]*?<\/\1>/gi, " ");
-  // Some feeds escape their HTML (&lt;p&gt;). Decode first so it is removed too.
-  s = decodeEntities(s);
-  s = s.replace(/<(script|style|noscript)[^>]*>[\s\S]*?<\/\1>/gi, " ");
-  s = s.replace(/<br\s*\/?>/gi, " ");
-  s = s.replace(/<\/(p|div|li|h[1-6]|tr)>/gi, " ");
-  // Tag regex that also handles quoted attributes which contain ">" (e.g. title="Games > X").
-  s = s.replace(/<(?:[^>"']|"[^"]*"|'[^']*')*>/g, " ");
-  // A cut-off tag at the end, e.g. '<img src="https://...'
-  s = s.replace(/<[a-zA-Z!/][^>]*$/, " ");
-  s = decodeEntities(s);
+  // Some feeds escape their HTML twice (&amp;lt;p&amp;gt;). Decode and strip
+  // in a small loop so the tags and entities are gone after any depth.
+  for (let pass = 0; pass < 3; pass++) {
+    const before = s;
+    s = s.replace(/<(script|style|noscript)[^>]*>[\s\S]*?<\/\1>/gi, " ");
+    // Tag regex that also handles quoted attributes which contain ">" (e.g. title="Games > X").
+    s = s.replace(/<(?:[^>"']|"[^"]*"|'[^']*')*>/g, " ");
+    // Decode, then strip any tag again: decoded &quot; inside an attribute
+    // can hide a tag from the quoted-attribute rule above.
+    s = decodeEntities(s);
+    s = s.replace(/<(script|style|noscript)[^>]*>[\s\S]*?<\/\1>/gi, " ");
+    s = s.replace(/<(?:[^>"']|"[^"]*"|'[^']*')*>/g, " ");
+    s = s.replace(/<[a-zA-Z!/][^>]*>/g, " ");
+    // A cut-off tag at the end, e.g. '<img src="https://...'
+    s = s.replace(/<[a-zA-Z!/][^>]*$/, " ");
+    if (s === before) break;
+  }
   s = s.replace(/\s+([.,;:!?])/g, "$1");
   return s.replace(/\s+/g, " ").trim();
 }
@@ -412,7 +423,7 @@ function parseFeed(xml, feed) {
       .trim();
     const descText = trimExcerpt(stripHtml(rawDesc));
     const contentText = trimExcerpt(stripHtml(rawContent));
-    const fullText = (contentText.length > descText.length ? contentText : descText).slice(0, MAX_CONTENT_CHARS);
+    const fullText = trimPromoText((contentText.length > descText.length ? contentText : descText).slice(0, MAX_CONTENT_CHARS));
     const teaserSource = descText || contentText;
     const summary = teaserSource.length > 300 ? teaserSource.slice(0, 300).replace(/\s+\S*$/, "") + "..." : teaserSource;
     const image = extractImage(block, `${rawContent} ${rawDesc}`);
@@ -472,7 +483,7 @@ function normalizeLink(u) {
     const url = new URL(u);
     url.hash = "";
     for (const k of [...url.searchParams.keys()]) {
-      if (/^utm_|^(ref|source|fbclid|gclid)$/i.test(k)) url.searchParams.delete(k);
+      if (/^utm_|^(ref|source|fbclid|gclid|snr|cmpid|campaign)$/i.test(k)) url.searchParams.delete(k);
     }
     return url.toString();
   } catch {
@@ -492,22 +503,125 @@ function titleTokens(t) {
   return new Set(
     normalizeTitle(t)
       .split(" ")
-      .filter((w) => w.length > 1 && !STOP_WORDS.has(w) && !/^\d+$/.test(w))
+      .filter((w) => (w.length > 1 || /^\d$/.test(w)) && !STOP_WORDS.has(w))
   );
 }
 
+// Series numbers in a title ("Part 3", "Version 2.0", "2.0 update"). Two
+// titles with different series numbers are different stories.
+function seriesNumbers(title) {
+  const out = new Set();
+  const t = String(title || "");
+  let m;
+  const re1 = /\b(?:part|episode|chapter|volume|vol|season|phase|stage|act|book|installment)\s*\.?\s*(\d+(?:\.\d+)?)/gi;
+  while ((m = re1.exec(t))) out.add(m[1]);
+  const re2 = /\b(version|ver|update)\s*\.?\s*(\d+(?:\.\d+)?)|\b(\d+(?:\.\d+)?)\s+(?:update|patch)\b/gi;
+  while ((m = re2.exec(t))) out.add(m[2] || m[3]);
+  return out;
+}
+
 // True when two news titles mostly talk about the same thing (for example the same
-// announcement from two sites). Deals are not merged because prices can differ.
-function isSameStory(aTokens, bTokens) {
+// announcement from two sites). Deals use their own rule (see dealTitleKey).
+function isSameStory(aTokens, bTokens, aTitle, bTitle) {
   if (!aTokens || !bTokens) return false;
   const min = Math.min(aTokens.size, bTokens.size);
   if (min < 3) return false;
   let shared = 0;
   for (const w of aTokens) if (bTokens.has(w)) shared++;
-  return shared / min >= 0.7;
+  const max = Math.max(aTokens.size, bTokens.size);
+  if (!(shared / min >= 0.7 || (shared >= 4 && shared / min >= 0.64 && shared / max >= 0.5))) return false;
+  const an = seriesNumbers(aTitle);
+  const bn = seriesNumbers(bTitle);
+  if (an.size || bn.size) {
+    let same = false;
+    for (const n of an) if (bn.has(n)) same = true;
+    if (!same) return false;
+  }
+  return true;
+}
+
+/* ===== Deal duplicates (same in site/worker.js) ===== */
+
+// Canonical key for a game store page, so the same GOG / Epic / Steam game
+// from two sources is one deal.
+function storeDealLink(u) {
+  try {
+    const url = new URL(u);
+    const host = url.hostname.replace(/^www\./i, "").toLowerCase();
+    if (host === "gog.com") {
+      const m = url.pathname.match(/^\/(?:[a-z]{2}\/)?game\/([^/]+)/i);
+      if (m) return "gog:" + m[1].toLowerCase();
+    }
+    if (host === "store.epicgames.com") {
+      const m = url.pathname.match(/\/p\/([^/]+)/i);
+      if (m) return "epic:" + m[1].toLowerCase().replace(/-[0-9a-f]{6}$/, "");
+    }
+    if (host === "store.steampowered.com") {
+      const m = url.pathname.match(/\/app\/(\d+)/i);
+      if (m) return "steam:" + m[1];
+    }
+  } catch { /* not a web link */ }
+  return "";
+}
+
+const DEAL_STORE_TAG_RE = /\(\s*(?:epic games(?: store)?|epic|gog(?:\.com)?|steam|mobile|pc|playstation(?: [45])?|ps[45]|xbox(?: series [xs])?|nintendo switch(?: 2)?|switch(?: 2)?|android|ios|windows|mac(?:os)?|linux|prime gaming|amazon(?: games)?|indiegala|itch\.io|lenovo gaming|humble bundle|free|on sale|deal|updated)\s*\)/g;
+const DEAL_NOISE_WORDS = new Set([
+  "free", "freebie", "freebies", "giveaway", "giveaways", "is", "are", "now", "live", "currently", "keep",
+  "to", "on", "for", "a", "an", "the", "limited", "time", "while", "you", "can", "grab", "it", "get",
+  "back", "updated", "new", "steam", "gog", "epic", "game", "games", "store", "mobile", "pc", "key",
+  "keys", "drop", "lenovo", "gaming", "indiegala", "humble", "bundle", "prime", "amazon", "itch", "io",
+  "claim", "download", "deal", "deals", "sale", "available", "usd", "shipping", "only", "off", "about",
+  "change", "thats", "that", "but", "its"
+]);
+
+// Normalized product name for a deal title. "Anna's Quest [FREE]" and
+// "Anna's Quest (GOG) Giveaway" give the same key; "Serious Sam: The First
+// Encounter" and "Serious Sam: The Second Encounter" do not.
+function dealTitleKey(title) {
+  let s = String(title || "").toLowerCase().replace(/[\u2019`]/g, "'");
+  s = s.replace(DEAL_STORE_TAG_RE, " ");
+  s = s.replace(/\s*[-\u2013\u2014]\s*\d{1,2}\s*%\s*/g, " ");
+  s = s.replace(/\b\d{1,2}\s*%\s*(?:off\b)?/g, " ");
+  s = s.replace(/[$\u20ac\u00a3]\s*\d[\d.,]*/g, " ");
+  s = s.replace(/\[[^\]]*\]/g, " ");
+  s = s.replace(/'s\b/g, "s");
+  s = s.replace(/[^a-z0-9]+/g, " ").trim();
+  return s.split(" ").filter((w) => w && !DEAL_NOISE_WORDS.has(w)).join(" ");
+}
+
+const FREE_DEAL_RE = /\bfree\b|\bfreebie\b|\bgiveaway\b|free to keep|100%\s*off/i;
+
+// Store for a free deal: "epic-mobile" and "epic" stay apart because Epic
+// can give a phone game and a PC game on the same day.
+function freeDealStore(item) {
+  const text = String(item.title || "") + "\n" + String(item.summary || "") + "\n" + String(item.link || "");
+  if (/store\.epicgames\.com|epic games|epicgames|\bepic\b/i.test(text)) {
+    return /\bmobile\b|\bios\b|\bandroid\b/i.test(text) ? "epic-mobile" : "epic";
+  }
+  if (/gog\.com|\bgog\b/i.test(text)) return "gog";
+  if (/steampowered\.com|\bsteam\b/i.test(text)) return "steam";
+  return "other";
 }
 
 const JUNK_PARA_RE = /^(advertisement|advert|sponsored|cookie|subscribe|sign up|sign in|log in|newsletter|follow us|share (this|on|it)|related( articles| stories| topics)?\b|read more|click here|comments?\b|leave a reply|we may earn|affiliate|support us|become a (member|patron)|join our|check out our|more from|latest news|trending now|recommended|you might (also )?like|don'?t miss|watch:|listen:|image:|image credit|photo:|via\b)/i;
+
+// Text from a bot-check page (Cloudflare and others) is never article text.
+const BOT_CHECK_RE = /just a moment|verify you are (not )?a bot|security service to protect against malicious bots|challenges\.cloudflare\.com|enable javascript and cookies to continue|checking your browser before accessing|complete the security check|attention required!? \| cloudflare|request blocked|access to this page has been denied/i;
+
+// Promo lines some sites add at the end of the article (follow us, subscribe,
+// paywall box). Cut the text there so the reader does not see them.
+const PROMO_TAIL_RE = /\b(?:follow us on (?:twitter|x|facebook|linkedin|instagram|youtube|threads|bluesky)|subscribe to (?:our|the) newsletter|sign up for (?:our|the) newsletter|join (?:us on )?telegram|join our .{0,30}(?:subreddit|discord|newsletter)|also, feel free to follow us|don'?t forget to (?:join|subscribe|follow)|already a subscriber\? sign in|back to the homepage|need to partner with us for promoting|prices are in usd before tax)/i;
+
+function trimPromoText(text) {
+  if (!text) return text;
+  const m = PROMO_TAIL_RE.exec(text);
+  if (!m || m.index < text.length * 0.5) return text;
+  let cut = text.slice(0, m.index);
+  const lastStop = Math.max(cut.lastIndexOf(". "), cut.lastIndexOf(".\n"), cut.lastIndexOf("! "), cut.lastIndexOf("? "));
+  if (lastStop > cut.length * 0.6) cut = cut.slice(0, lastStop + 1);
+  cut = cut.trim();
+  return cut || text;
+}
 
 function extractOgImage(html) {
   const re = /<meta\b[^>]*>/gi;
@@ -618,6 +732,9 @@ function extractArticle(html) {
     const cut = text.lastIndexOf("\n\n");
     if (cut > MAX_CONTENT_CHARS * 0.7) text = text.slice(0, cut);
   }
+  // Bot-check pages (Cloudflare, captchas) are not article text.
+  if (BOT_CHECK_RE.test(text)) return { content: "", image: ogImage, exact: false };
+  text = trimPromoText(text);
   return { content: text, image: ogImage, exact: exact && text.length >= 150 };
 }
 
@@ -710,6 +827,8 @@ function extractFromMarkdown(md) {
     const cut = content.lastIndexOf("\n\n");
     if (cut > MAX_CONTENT_CHARS * 0.7) content = content.slice(0, cut);
   }
+  if (BOT_CHECK_RE.test(content)) content = "";
+  content = trimPromoText(content);
   return { content, image };
 }
 
@@ -771,6 +890,15 @@ function applyArticle(item, details, fromReader) {
   if (!item.image && details.image) {
     item.image = absoluteUrl(details.image, item.link);
     changed = true;
+  }
+  // Some feeds (for example TLDR AI) send only a title. Use the start of the
+  // article text as the card teaser.
+  if (!item.summary && details.content) {
+    const t = String(details.content).replace(/\s+/g, " ").trim();
+    if (t) {
+      item.summary = t.length > 300 ? t.slice(0, 300).replace(/\s+\S*$/, "") + "..." : t;
+      changed = true;
+    }
   }
   if (item.image) allowedImages.add(item.image);
   // A reader returns the whole page text, and the page's own article container
@@ -891,6 +1019,9 @@ function buildFeed(allItems, feedId) {
   const seenTitles = new Set();
   const kept = [];
   const keptNewsTokens = [];
+  const keptDeals = [];
+  const seenDealKeys = new Set();
+  const seenStoreLinks = new Set();
   let hiddenSwitch2 = 0;
   let hiddenSports = 0;
   let hiddenNotAi = 0;
@@ -921,7 +1052,22 @@ function buildFeed(allItems, feedId) {
     let tokens = null;
     if (it.kind !== "deal") {
       tokens = titleTokens(it.title);
-      if (keptNewsTokens.some((other) => isSameStory(tokens, other))) continue;
+      if (keptNewsTokens.some((other) => isSameStory(tokens, other.tokens, it.title, other.title))) continue;
+    } else {
+      // Deals: one card per game or product, also across stores and sources.
+      const dealKey = dealTitleKey(it.title);
+      const storeLink = storeDealLink(linkKey);
+      const dupDeal = (dealKey && seenDealKeys.has(dealKey)) || (storeLink && seenStoreLinks.has(storeLink));
+      let dupSlot = false;
+      if (!dupDeal && FREE_DEAL_RE.test(it.title)) {
+        const store = freeDealStore(it);
+        if (store !== "other") {
+          dupSlot = keptDeals.some((other) => FREE_DEAL_RE.test(other.title) && freeDealStore(other) === store && Math.abs((other._ts || 0) - (it._ts || 0)) <= 75 * 60 * 1000);
+        }
+      }
+      if (dealKey) seenDealKeys.add(dealKey);
+      if (storeLink) seenStoreLinks.add(storeLink);
+      if (dupDeal || dupSlot) continue;
     }
 
     const count = perFeed.get(it.source) || 0;
@@ -930,7 +1076,8 @@ function buildFeed(allItems, feedId) {
     seenLinks.add(linkKey);
     if (titleKey.length > 15) seenTitles.add(titleKey);
     perFeed.set(it.source, count + 1);
-    if (tokens) keptNewsTokens.push(tokens);
+    if (tokens) keptNewsTokens.push({ tokens, title: it.title });
+    if (it.kind === "deal") keptDeals.push(it);
 
     const tags = feedId === "ai"
       ? classifyAi(it, { topic: it.sourceTopic, kind: it.kind })

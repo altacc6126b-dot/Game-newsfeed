@@ -13,9 +13,11 @@ search, cached feed and phone article cache. Your text size is shared.
 ## What it does
 
 - Gaming: 18 sources (13 news feeds, 5 deal feeds), refreshed every 10 minutes.
-- AI: 22 sources (21 news feeds, 1 deal feed): cheap and strong models, pricing and deals
+- AI: 26 sources (25 news feeds, 1 deal feed): cheap and strong models, pricing and deals
   (Vercel, Freebuff and others), coding agents for beginners, Android and web app tools, and
   AI promotions. General tech sources keep only stories that talk about AI.
+- Duplicates are dropped: same link, near-identical title, and the same game deal from
+  another store or source (for example a free game listed by three sites).
 - Hides Switch 2 exclusives (except Pokemon Winds and Waves) and sports/racing games.
 - Tap a story to open the full article. Tap the article to close it; the story turns grey.
 - Swipe up = next story, down = previous story. Swipe left = next feed (Gaming to AI), right = previous feed on the AI feed (Gaming).
@@ -25,7 +27,7 @@ search, cached feed and phone article cache. Your text size is shared.
 - Share button: opens the phone share sheet, or copies the article link.
 - Undo button on the message after Hide puts the story back.
 - Text size: A- and A+ in the article view; the choice is saved on the phone.
-- Small images: cards load a resized WebP copy through `/api/img?u=...&w=800` (falls back to the full image).
+- Small images: cards load a resized WebP copy through `/api/img?u=...&w=600` (falls back to the full image).
 - Phone article cache: the full text of opened stories is saved on the phone, so they open at once and work offline.
 - Prefetch: the full text of the next 1-2 stories loads in the background (skipped on Save-Data or 2G).
 - Home-screen app: `manifest.webmanifest`, icons, and `sw.js` (offline page and files; `/api/` is never cached).

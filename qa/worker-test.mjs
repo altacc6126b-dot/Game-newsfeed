@@ -88,7 +88,7 @@ const rAi = await req("/api/news?feed=ai");
 const ai = await rAi.json();
 const aiItems = ai.items || [];
 ok("ai news 200", rAi.status === 200, "items=" + aiItems.length + " sources=" + (ai.sources || []).length);
-ok("ai sources 22 all ok", Array.isArray(ai.sources) && ai.sources.length === 22 && ai.sources.every((s) => s.ok), "failed=" + (ai.sources || []).filter((s) => !s.ok).map((s) => s.name).join(","));
+ok("ai sources 26 all ok", Array.isArray(ai.sources) && ai.sources.length === 26 && ai.sources.every((s) => s.ok), "failed=" + (ai.sources || []).filter((s) => !s.ok).map((s) => s.name).join(","));
 ok("ai items present", aiItems.length >= 20, "n=" + aiItems.length);
 ok("ai all links http(s)", aiItems.every((i) => /^https?:\/\//i.test(i.link)));
 ok("ai unique ids", new Set(aiItems.map((i) => i.id)).size === aiItems.length);
@@ -134,7 +134,7 @@ const rHealth = await req("/api/health");
 const jHealth = await rHealth.json();
 ok("health 200 ok", rHealth.status === 200 && jHealth.ok === true && Array.isArray(jHealth.sources), "stories=" + jHealth.stories);
 ok("health both feeds ok", jHealth.feeds && jHealth.feeds.game && jHealth.feeds.ai && jHealth.feeds.game.ok === true && jHealth.feeds.ai.ok === true, "game=" + jHealth.feeds?.game?.stories + " ai=" + jHealth.feeds?.ai?.stories);
-ok("health sources tagged per feed", jHealth.sources.filter((s) => s.feed === "game").length === 18 && jHealth.sources.filter((s) => s.feed === "ai").length === 22);
+ok("health sources tagged per feed", jHealth.sources.filter((s) => s.feed === "game").length === 18 && jHealth.sources.filter((s) => s.feed === "ai").length === 26);
 
 // Daily scheduled check: quiet when feeds work, alerts + fails when feeds are down.
 {

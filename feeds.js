@@ -38,19 +38,21 @@ const aiFeeds = [
   // Cheap and strong models
   { name: "Hugging Face Blog", url: "https://huggingface.co/blog/feed.xml", kind: "news", topic: "cheap" },
   { name: "The Decoder", url: "https://the-decoder.com/feed/", kind: "news", topic: "cheap", aiOnly: true },
-  { name: "TLDR AI", url: "https://tldr.tech/api/rss/ai", kind: "news", topic: "cheap" },
   { name: "OpenAI News", url: "https://openai.com/news/rss.xml", kind: "news", topic: "cheap" },
   { name: "Google AI Blog", url: "https://blog.google/technology/ai/rss/", kind: "news", topic: "cheap" },
   { name: "The Rundown AI", url: "https://www.therundown.ai/feed", kind: "news", topic: "cheap", aiOnly: true },
   { name: "Ars Technica AI", url: "https://arstechnica.com/ai/feed/", kind: "news", topic: "cheap" },
   { name: "The Register AI/ML", url: "https://www.theregister.com/software/ai_ml/headlines.atom", kind: "news", topic: "cheap" },
   { name: "TechCrunch AI", url: "https://feeds.feedburner.com/TechCrunch/AI", kind: "news", topic: "cheap", aiOnly: true },
+  { name: "The Verge AI", url: "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml", kind: "news", topic: "cheap", aiOnly: true },
+  { name: "MarkTechPost", url: "https://www.marktechpost.com/feed/", kind: "news", topic: "cheap", aiOnly: true },
+  { name: "Unite.AI", url: "https://www.unite.ai/feed/", kind: "news", topic: "cheap", aiOnly: true },
+  { name: "SiliconANGLE AI", url: "https://siliconangle.com/category/ai/feed/", kind: "news", topic: "cheap", aiOnly: true },
 
   // Pricing, deals and promotions
   { name: "Vercel Blog", url: "https://vercel.com/blog/rss.xml", kind: "news", topic: "pricing", aiOnly: true },
   { name: "Vercel Changelog", url: "https://vercel.com/changelog/rss.xml", kind: "news", topic: "pricing", aiOnly: true },
   { name: "Freebuff Blog", url: "https://www.freebuff.com/blog/rss.xml", kind: "news", topic: "pricing" },
-  { name: "Product Hunt", url: "https://www.producthunt.com/feed", kind: "news", topic: "pricing", aiOnly: true },
   { name: "Slickdeals AI deals", url: "https://www.slickdeals.net/newsearch.php?rss=1&q=ai", kind: "deal", topic: "pricing", aiOnly: true },
 
   // Coding agents and harnesses
@@ -60,6 +62,8 @@ const aiFeeds = [
   { name: "Zed Blog", url: "https://zed.dev/blog.rss", kind: "news", topic: "agents", aiOnly: true },
   { name: "Latent Space", url: "https://www.latent.space/feed", kind: "news", topic: "agents", aiOnly: true },
   { name: "JetBrains AI Blog", url: "https://blog.jetbrains.com/ai/feed/", kind: "news", topic: "agents" },
+  { name: "InfoQ AI/ML", url: "https://feed.infoq.com/ai-ml-data-eng/", kind: "news", topic: "agents", aiOnly: true },
+  { name: "The New Stack AI", url: "https://thenewstack.io/category/ai/feed/", kind: "news", topic: "agents", aiOnly: true },
 
   // Android apps, web apps and beginner friendly tools
   { name: "Android Authority", url: "https://www.androidauthority.com/feed/", kind: "news", topic: "apps", aiOnly: true },

@@ -486,7 +486,7 @@ h1 {
 
 .story-title {
   margin: 0;
-  font-size: clamp(1.5rem, 4.8vw, 2.55rem);
+  font-size: clamp(1.5rem, 4.8vw, min(2.55rem, 44px));
   line-height: 1.16;
   font-weight: 800;
   letter-spacing: -0.2px;
@@ -1050,6 +1050,12 @@ h1 {
     flex-direction: column;
     padding-top: calc(var(--hud-h) + 44px);
   }
+  .story-title {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 4;
+    overflow: hidden;
+  }
   .story-media {
     position: static;
     flex: 1 1 auto;
@@ -1120,6 +1126,13 @@ h1 {
     flex-direction: column;
     padding-top: calc(var(--hud-h) + 46px);
   }
+  /* A very long title ends with "..." on the card; the article shows it all. */
+  .story-title {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 4;
+    overflow: hidden;
+  }
   .story-media {
     position: static;
     flex: 1 1 auto;
@@ -1143,11 +1156,13 @@ h1 {
     padding: 8px 14px calc(12px + env(safe-area-inset-bottom));
     gap: 5px;
   }
-  .story-title { font-size: clamp(1.12rem, 5.4vw, 1.5rem); line-height: 1.13; }
+  .story-title { font-size: clamp(1.12rem, 5.4vw, 1.5rem); line-height: 1.13; -webkit-line-clamp: 3; }
   .story-snippet { font-size: 0.84rem; line-height: 1.4; -webkit-line-clamp: 2; }
   .story-meta { font-size: 0.74rem; }
   .story-hint { padding: 4px 10px; font-size: 0.76rem; }
   .story-index { padding: 3px 8px; font-size: 0.7rem; }
+  .card-actions { gap: 4px; }
+  .card-actions button { padding: 5px 10px; font-size: 0.72rem; }
 }
 
 /* Short wide screens (landscape phones): image on the left, text on the right.
@@ -1160,10 +1175,17 @@ h1 {
     bottom: 12px;
     padding: 0 8px;
   }
+  /* Buttons in one row above the text, so long titles never sit under them. */
+  .card-actions {
+    flex-direction: row;
+    top: calc(var(--hud-h) + 10px);
+    right: 14px;
+    gap: 6px;
+  }
   .story-body {
     left: 50%;
     right: 0;
-    top: calc(var(--hud-h) + 46px);
+    top: calc(var(--hud-h) + 54px);
     bottom: 0;
     max-width: none;
     padding: 0 16px 12px 8px;
@@ -1173,7 +1195,14 @@ h1 {
     justify-content: safe center;
   }
   .hide-btn { right: 14px; }
-  .story-title { font-size: clamp(1.1rem, 3.6vh, 1.6rem); }
+  .story-title {
+    font-size: clamp(1.1rem, 3.6vh, 1.6rem);
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
   .story-snippet { -webkit-line-clamp: 3; }
 }
 
@@ -1181,13 +1210,13 @@ h1 {
    card fits on the screen. */
 @media (min-width: 520px) and (max-height: 380px) {
   .story-body { gap: 4px; padding-bottom: 6px; }
-  .story-title { font-size: clamp(0.95rem, 3.4vh, 1.25rem); line-height: 1.1; }
+  .story-title { font-size: clamp(0.95rem, 3.4vh, 1.25rem); line-height: 1.1; -webkit-line-clamp: 2; }
   .story-snippet { display: none; }
   .story-meta { font-size: 0.7rem; }
   .story-foot { margin-top: 0; }
   .story-hint { padding: 4px 10px; font-size: 0.74rem; }
   .story-index { padding: 3px 8px; font-size: 0.68rem; }
-  .hide-btn { padding: 5px 10px; font-size: 0.7rem; }
+  .card-actions button { padding: 5px 9px; font-size: 0.72rem; }
 }
 
 @media (prefers-reduced-motion: reduce) {
