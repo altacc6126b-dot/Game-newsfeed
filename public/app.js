@@ -710,11 +710,11 @@
         if (state.deleted.has(it.id) || state.muted.has(it.source)) continue;
         if (hasQuery && !matchesQuery(it)) continue;
         counts.all += 1;
-        const tags = it.tags || [];
-        if (!tags.length) continue;
+        const tags = itemTagSet(it);
+        if (tags.size === 0) continue;
         for (const tab of tagTabs) {
           for (const t of tab.tags) {
-            if (tags.includes(t)) { counts[tab.id] += 1; break; }
+            if (tags.has(t)) { counts[tab.id] += 1; break; }
           }
         }
       }

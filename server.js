@@ -20,6 +20,13 @@ let inflight = null;
 
 // Full article text and lead image, kept between refreshes so the page opens fast.
 const articleCache = new Map(); // link -> { content, image }
+function trimArticleCache() {
+  while (articleCache.size > 550) {
+    const first = articleCache.keys().next().value;
+    if (first === undefined) break;
+    articleCache.delete(first);
+  }
+}
 // Images that belong to current stories; only these may go through /api/img.
 const imageCache = new Map(); // url -> { type, buf }
 const IMAGE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
@@ -556,7 +563,7 @@ async function enrichItem(item) {
   try {
     const details = await fetchArticleDetails(item.link);
     if (details.content || details.image) {
-      if (articleCache.size > 600) articleCache.clear();
+      trimArticleCache();
       articleCache.set(item.link, details);
       applyArticle(item, details);
     }
@@ -581,7 +588,7 @@ async function completeArticle(item) {
     try {
       const details = await reader(item.link);
       if (details.content && details.content.length > 0) {
-        if (articleCache.size > 600) articleCache.clear();
+        trimArticleCache();
         articleCache.set(item.link, Object.assign({}, details, { fromReader: true }));
         applyArticle(item, details, true);
         return { ok: true };
@@ -822,12 +829,20 @@ const server = http.createServer(async (req, res) => {
           // CDN can fetch those for us.
           got = await fetchImage("https://i0.wp.com/" + target.host + target.pathname + target.search, "");
         }
-        if (imageCacheBytes + got.buf.length > IMAGE_CACHE_MAX_BYTES || imageCache.size > 200) {
-          imageCache.clear();
-          imageCacheBytes = 0;
+        const gotSize = got.buf.length;
+        if (imageCache.has(u)) {
+          const old = imageCache.get(u);
+          imageCacheBytes -= (old && old.buf && old.buf.length) || 0;
+          imageCache.delete(u);
+        }
+        while ((imageCacheBytes + gotSize > IMAGE_CACHE_MAX_BYTES || imageCache.size >= 200) && imageCache.size > 0) {
+          const firstKey = imageCache.keys().next().value;
+          const old = imageCache.get(firstKey);
+          imageCacheBytes -= (old && old.buf && old.buf.length) || 0;
+          imageCache.delete(firstKey);
         }
         imageCache.set(u, got);
-        imageCacheBytes += got.buf.length;
+        imageCacheBytes += gotSize;
         res.writeHead(200, { "Content-Type": got.type, "Cache-Control": "public, max-age=3600" });
         res.end(got.buf);
       } catch {

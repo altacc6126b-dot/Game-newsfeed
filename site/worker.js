@@ -128,6 +128,15 @@ const BROWSER_UA =
 let memCache = { time: 0, data: null };
 let refreshing = false;
 const articleCache = new Map(); // link -> { content, image }
+// Keep the article cache from growing without bound. Evict the oldest entry
+// instead of clearing everything, so a busy day does not re-run readers.
+function trimArticleCache() {
+  while (articleCache.size > 280) {
+    const first = articleCache.keys().next().value;
+    if (first === undefined) break;
+    articleCache.delete(first);
+  }
+}
 const imageCache = new Map(); // url -> { type, buf }
 const IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 let imageCacheBytes = 0;
@@ -714,7 +723,7 @@ async function completeArticleOnce(item) {
     try {
       const details = await fetchArticleDetails(item.link, Math.max(800, Math.min(7000, left())));
       if (details.content || details.image) {
-        if (articleCache.size > 300) articleCache.clear();
+        trimArticleCache();
         articleCache.set(item.link, details);
         applyArticle(item, details);
         ok = true;
@@ -729,7 +738,7 @@ async function completeArticleOnce(item) {
       try {
         const details = await reader(item.link, Math.max(800, Math.min(9000, left())));
         if (details.content && details.content.length > 0) {
-          if (articleCache.size > 300) articleCache.clear();
+          trimArticleCache();
           articleCache.set(item.link, Object.assign({}, details, { fromReader: true }));
           applyArticle(item, details, true);
           ok = true;
@@ -869,13 +878,13 @@ async function refresh(ctx) {
   for (const it of built.items) if (it.image) allowedImages.add(it.image);
   memCache = { time: Date.now(), data };
   // Keep the edge copy fresh too, so a new Worker instance answers at once.
+  // Write it in the background so the refresh reply is not held up.
   if (typeof caches !== "undefined" && caches.default) {
-    try {
-      await caches.default.put(
-        FEED_CACHE_KEY,
-        new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=600" } })
-      );
-    } catch { /* cache is optional */ }
+    const put = caches.default.put(
+      FEED_CACHE_KEY,
+      new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=600" } })
+    ).catch(() => {});
+    if (ctx && ctx.waitUntil) { try { ctx.waitUntil(put); } catch { /* ignore */ } }
   }
   // Put the top story pictures in the edge cache now, so the first visitor
   // in each area gets them at once instead of waiting for a resize helper.
@@ -1182,7 +1191,12 @@ async function handleApi(request, url, ctx) {
     // A fresh worker may not have the feed in memory yet. Load it first so the
     // image allow-list is filled.
     if (!(await isAllowedImage(u))) {
-      try { await getNews(false); } catch { /* keep the 404 below */ }
+      // Only fetch the feed when this Worker copy has none in memory. A stale
+      // cache still holds the allow-list, and article-derived pictures are
+      // handled by the story-id check below, so no heavy refresh is needed.
+      if (!memCache.data) {
+        try { await getNews(false, ctx); } catch { /* keep the 404 below */ }
+      }
     }
     // A story without a feed picture can get one from its article page (for
     // example og:image). The page sends the story id with the image request, so
