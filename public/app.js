@@ -1442,6 +1442,15 @@
   }
 
   function loadFullArticle(item) {
+    // A story opened before the next feed load may still have its text on
+    // the phone. Apply it now so no network request is needed.
+    if (!hasFullText(item)) {
+      const c = articleStore[item.id];
+      if (c && typeof c.c === "string" && c.c.length > (item.summary || "").length) {
+        item.content = c.c;
+        item.full = true;
+      }
+    }
     if (hasFullText(item)) return;
     if (state.loadingArticles.has(item.id) || state.articleTried.has(item.id)) return;
     state.loadingArticles.add(item.id);
