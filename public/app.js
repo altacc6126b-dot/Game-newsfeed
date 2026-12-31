@@ -1235,13 +1235,14 @@
       img.referrerPolicy = "no-referrer";
       // The next picture matters most. The ones after it wait their turn.
       img.fetchPriority = i === index + 1 ? "high" : "low";
-      img.src = thumbUrl(it.image, it);
-      if (img.decode) img.decode().catch(() => {});
       // Keep a reference until the load ends, so the browser does not drop it.
+      // Set the handlers before src: a cached image can finish at once.
       preloadRefs.add(img);
       const drop = () => preloadRefs.delete(img);
       img.onload = drop;
-      img.onerror = drop;
+      img.onerror = () => { preloaded.delete(it.image); drop(); };
+      img.src = thumbUrl(it.image, it);
+      if (img.decode) img.decode().catch(() => {});
     });
   }
 

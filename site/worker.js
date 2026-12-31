@@ -137,10 +137,13 @@ function trimArticleCache() {
     articleCache.delete(first);
   }
 }
-const imageCache = new Map(); // url -> { type, buf }
+const imageCache = new Map(); // cache key -> { type, buf, cc }
 const IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const RESIZED_MAX_AGE = 604800;
+const FULL_MAX_AGE = 86400;
 let imageCacheBytes = 0;
 let allowedImages = new Set();
+const resizeRetryAt = new Map(); // cache key -> retry time after a resize helper failure
 
 // Small error counts sent by the page (for example article timeouts). Plain
 // numbers only, never Promises. Shown in /api/health.
@@ -162,9 +165,10 @@ async function readImageEdge(key) {
     const hit = await caches.default.match(imageEdgeKey(key));
     if (!hit) return null;
     const type = hit.headers.get("content-type") || "image/webp";
+    const cc = hit.headers.get("cache-control") || "public, max-age=86400";
     const buf = await hit.arrayBuffer();
     if (!buf || buf.byteLength === 0) return null;
-    return { type, buf };
+    return { type, buf, cc };
   } catch { return null; }
 }
 // An image found inside a story page (for example og:image for a feed item
@@ -198,11 +202,11 @@ async function isAllowedImage(u) {
   } catch { /* ignore */ }
   return false;
 }
-function writeImageEdge(ctx, key, type, buf, maxAge) {
+function writeImageEdge(ctx, key, type, buf, cc) {
   if (typeof caches === "undefined" || !caches.default) return;
   const put = caches.default.put(
     imageEdgeKey(key),
-    new Response(buf, { headers: { "Content-Type": type, "Cache-Control": "public, max-age=" + maxAge } })
+    new Response(buf, { headers: { "Content-Type": type, "Cache-Control": cc } })
   ).catch(() => {});
   if (ctx && ctx.waitUntil) { try { ctx.waitUntil(put); } catch { /* ignore */ } return; }
   return put;
@@ -210,14 +214,14 @@ function writeImageEdge(ctx, key, type, buf, maxAge) {
 
 // Keep the image cache under its byte and entry limits by dropping the oldest
 // entries only, not the whole cache (repeated clears caused re-downloads).
-function putImageCache(key, type, buf) {
+function putImageCache(key, type, buf, cc) {
   const size = buf.byteLength || 0;
   if (imageCache.has(key)) {
     const old = imageCache.get(key);
     imageCacheBytes -= (old && old.buf && old.buf.byteLength) || 0;
     imageCache.delete(key);
   }
-  imageCache.set(key, { type, buf });
+  imageCache.set(key, { type, buf, cc: cc || "public, max-age=" + FULL_MAX_AGE });
   imageCacheBytes += size;
   while ((imageCacheBytes > IMAGE_CACHE_MAX_BYTES || imageCache.size > 300) && imageCache.size > 1) {
     const firstKey = imageCache.keys().next().value;
@@ -704,6 +708,8 @@ function absoluteUrl(u, base) {
 
 function applyArticle(item, details, fromReader) {
   if (!details) return;
+  const beforeImage = item.image;
+  const beforeFull = !!item.full;
   if (details.content && details.content.length > (item.content || "").length + 40) item.content = details.content;
   if (!item.image && details.image) item.image = absoluteUrl(details.image, item.link);
   if (item.image) allowedImages.add(item.image);
@@ -712,6 +718,8 @@ function applyArticle(item, details, fromReader) {
   // complete even if it is short. No text means no "full" flag.
   const readerText = fromReader || details.fromReader;
   if ((item.content || "").length >= 500 || (readerText && (details.content || "").length >= 150) || details.exact) item.full = true;
+  // The light feed JSON is reused; rebuild it when an image or full flag grows.
+  if (item.image !== beforeImage || !!item.full !== beforeFull) lightJsonCache = { data: null, json: "" };
 }
 
 async function completeArticleOnce(item) {
@@ -979,20 +987,26 @@ async function warmTopImages(items) {
     const big = upgradeSmallImageUrl(it.image);
     if (seen.has(big)) continue;
     seen.add(big);
-    let target = null;
-    try { target = new URL(big); } catch { continue; }
-    if (!target || !/^https?:$/.test(target.protocol)) continue;
-    jobs.push({ u: big, target });
+    let target = null, bigTarget = null;
+    try { target = new URL(it.image); bigTarget = new URL(big); } catch { continue; }
+    if (!target || !bigTarget || !/^https?:$/.test(target.protocol) || !/^https?:$/.test(bigTarget.protocol)) continue;
+    jobs.push({ u: it.image, target, big, bigTarget });
   }
   let next = 0;
   const runOne = async (job) => {
-    const cacheKey = job.u + "#" + WARM_W;
+    const cacheKey = job.big + "#" + WARM_W;
     try {
+      if (imageCache.has(cacheKey)) return;
       if (await readImageEdge(cacheKey)) return;
-      const got = await resizedImage(job.u, job.target, WARM_W);
-      if (!got) return;
-      putImageCache(cacheKey, got.type, got.buf);
-      await writeImageEdge(null, cacheKey, got.type, got.buf, 604800);
+      const retryAt = Date.now() + 10 * 60 * 1000;
+      if (resizeRetryAt.get(cacheKey) > Date.now()) return;
+      let got = await resizedImage(job.big, job.bigTarget, WARM_W);
+      if (!got && job.big !== job.u) got = await resizedImage(job.u, job.target, WARM_W);
+      if (!got) { resizeRetryAt.set(cacheKey, retryAt); return; }
+      resizeRetryAt.delete(cacheKey);
+      const cc = "public, max-age=" + RESIZED_MAX_AGE + ", immutable";
+      putImageCache(cacheKey, got.type, got.buf, cc);
+      await writeImageEdge(null, cacheKey, got.type, got.buf, cc);
     } catch { /* warming is optional */ }
   };
   const workers = Array.from({ length: Math.min(6, jobs.length) }, async () => {
@@ -1037,14 +1051,20 @@ function writeArticleEdge(ctx, id, payload) {
 
 // The page does not need the long article text for every story. Send only the
 // list data; the full text loads from /api/article when a story is opened.
-function lightFeed(data) {
-  return {
+// Serialize once per feed object, so warm hits do no mapping or JSON work.
+let lightJsonCache = { data: null, json: "" };
+function lightFeedJson(data) {
+  if (lightJsonCache.data === data) return lightJsonCache.json;
+  const light = {
     generatedAt: data.generatedAt,
     hiddenSwitch2: data.hiddenSwitch2,
     hiddenSports: data.hiddenSports,
     sources: data.sources,
     items: data.items.map((it) => Object.assign({}, it, { content: "" }))
   };
+  const json = JSON.stringify(light);
+  lightJsonCache = { data, json };
+  return json;
 }
 
 function startBackgroundRefresh(ctx) {
@@ -1109,7 +1129,9 @@ async function handleApi(request, url, ctx) {
   if (url.pathname === "/api/news") {
     try {
       const data = await getNews(url.searchParams.get("refresh") === "1", ctx);
-      return json(lightFeed(data));
+      return new Response(lightFeedJson(data), {
+        headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }
+      });
     } catch (err) {
       return json({ error: String(err && err.message || err) }, 500);
     }
@@ -1129,9 +1151,11 @@ async function handleApi(request, url, ctx) {
     // Another instance may have finished this story already.
     const edge = await readArticleEdge(id);
     if (edge) {
+      const beforeImage = item.image, beforeFull = !!item.full;
       if (edge.content && edge.content.length > (item.content || "").length + 40) item.content = edge.content;
       if (!item.image && edge.image) item.image = edge.image;
       if (edge.full) item.full = true;
+      if (item.image !== beforeImage || !!item.full !== beforeFull) lightJsonCache = { data: null, json: "" };
       if (item.image) await rememberAllowedImage(ctx, item.image);
       return json({ id: item.id, content: item.content, image: item.image, full: !!item.full, ok: !!(edge.ok || edge.full) });
     }
@@ -1183,8 +1207,6 @@ async function handleApi(request, url, ctx) {
     let bigTarget = target;
     if (big !== u) { try { bigTarget = new URL(big); } catch { bigTarget = target; } }
     const cacheKey = w ? big + "#" + w : big;
-    const RESIZED_MAX_AGE = 604800;
-    const FULL_MAX_AGE = 86400;
 
     // 1. Memory, then the shared edge cache. Both only hold images that
     // passed the allow-list before, so a hit needs no feed wait at all.
@@ -1192,12 +1214,12 @@ async function handleApi(request, url, ctx) {
     if (memHit) {
       imageCache.delete(cacheKey);
       imageCache.set(cacheKey, memHit);
-      return new Response(memHit.buf, { headers: { "Content-Type": memHit.type, "Cache-Control": "public, max-age=" + (w ? RESIZED_MAX_AGE : FULL_MAX_AGE) + (w ? ", immutable" : "") } });
+      return new Response(memHit.buf, { headers: { "Content-Type": memHit.type, "Cache-Control": memHit.cc } });
     }
     const edgeHit = await readImageEdge(cacheKey);
     if (edgeHit) {
-      putImageCache(cacheKey, edgeHit.type, edgeHit.buf);
-      return new Response(edgeHit.buf, { headers: { "Content-Type": edgeHit.type, "Cache-Control": "public, max-age=" + (w ? RESIZED_MAX_AGE : FULL_MAX_AGE) + (w ? ", immutable" : "") } });
+      putImageCache(cacheKey, edgeHit.type, edgeHit.buf, edgeHit.cc);
+      return new Response(edgeHit.buf, { headers: { "Content-Type": edgeHit.type, "Cache-Control": edgeHit.cc } });
     }
 
     // A fresh worker may not have the feed in memory yet. Load it first so the
@@ -1231,17 +1253,42 @@ async function handleApi(request, url, ctx) {
     }
 
     // 2. A smaller WebP copy for phones: much less data, fast on slow phones.
-    // Try wsrv.nl first, then wp.com Photon as a second resize helper, so one
-    // outside service cannot slow the feed. If both fail, send the full image.
+    // Try wsrv.nl and wp.com Photon in parallel, so one slow helper cannot hold
+    // up the feed. If both fail, serve the full image from its own cache key.
     if (w) {
-      let got = await resizedImage(big, bigTarget, w);
-      // The larger copy did not load: use the feed link as it came.
-      if (!got && big !== u) got = await resizedImage(u, target, w);
-      if (got) {
-        putImageCache(cacheKey, got.type, got.buf);
-        writeImageEdge(ctx, cacheKey, got.type, got.buf, RESIZED_MAX_AGE);
-        return new Response(got.buf, { headers: { "Content-Type": got.type, "Cache-Control": "public, max-age=" + RESIZED_MAX_AGE + ", immutable" } });
+      const retryAllowed = !(resizeRetryAt.get(cacheKey) > Date.now());
+      if (retryAllowed) {
+        let got = await resizedImage(big, bigTarget, w);
+        // The larger copy did not load: use the feed link as it came.
+        if (!got && big !== u) got = await resizedImage(u, target, w);
+        if (got) {
+          resizeRetryAt.delete(cacheKey);
+          const cc = "public, max-age=" + RESIZED_MAX_AGE + ", immutable";
+          putImageCache(cacheKey, got.type, got.buf, cc);
+          writeImageEdge(ctx, cacheKey, got.type, got.buf, cc);
+          return new Response(got.buf, { headers: { "Content-Type": got.type, "Cache-Control": cc } });
+        }
+        resizeRetryAt.set(cacheKey, Date.now() + 10 * 60 * 1000);
+        if (resizeRetryAt.size > 500) {
+          const now = Date.now();
+          for (const [k, t] of resizeRetryAt) if (t <= now) resizeRetryAt.delete(k);
+        }
       }
+    }
+    // Full-size copy. It has its own cache key, so a resize outage never pins
+    // a big non-immutable file in the resized slot forever. A retry after ten
+    // minutes can still replace it with a small WebP copy.
+    const fullKey = big;
+    const fullMem = imageCache.get(fullKey);
+    if (fullMem && fullKey !== cacheKey) {
+      imageCache.delete(fullKey);
+      imageCache.set(fullKey, fullMem);
+      return new Response(fullMem.buf, { headers: { "Content-Type": fullMem.type, "Cache-Control": fullMem.cc } });
+    }
+    const fullEdge = await readImageEdge(fullKey);
+    if (fullEdge) {
+      putImageCache(fullKey, fullEdge.type, fullEdge.buf, fullEdge.cc);
+      return new Response(fullEdge.buf, { headers: { "Content-Type": fullEdge.type, "Cache-Control": fullEdge.cc } });
     }
     try {
       const fetchImage = async (src, referer) => {
@@ -1268,9 +1315,10 @@ async function handleApi(request, url, ctx) {
         }
       }
       if (!got) got = await fetchImage("https://i0.wp.com/" + target.host + target.pathname + target.search, "");
-      putImageCache(cacheKey, got.type, got.buf);
-      writeImageEdge(ctx, cacheKey, got.type, got.buf, FULL_MAX_AGE);
-      return new Response(got.buf, { headers: { "Content-Type": got.type, "Cache-Control": "public, max-age=" + FULL_MAX_AGE } });
+      const cc = "public, max-age=" + FULL_MAX_AGE;
+      putImageCache(fullKey, got.type, got.buf, cc);
+      writeImageEdge(ctx, fullKey, got.type, got.buf, cc);
+      return new Response(got.buf, { headers: { "Content-Type": got.type, "Cache-Control": cc } });
     } catch {
       return new Response("Could not load image", { status: 502, headers: { "Content-Type": "text/plain; charset=utf-8" } });
     }

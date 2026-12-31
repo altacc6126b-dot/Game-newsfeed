@@ -2,6 +2,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const zlib = require("zlib");
 const FEEDS = require("./feeds");
 const { classify, isHiddenSwitch2Exclusive, isSportsOrRacing } = require("./classify");
 
@@ -28,13 +29,187 @@ function trimArticleCache() {
   }
 }
 // Images that belong to current stories; only these may go through /api/img.
-const imageCache = new Map(); // url -> { type, buf }
+const imageCache = new Map(); // cache key -> { type, buf, maxAge, immutable }
 const IMAGE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const RESIZED_MAX_AGE = 604800;
+const FULL_MAX_AGE = 86400;
 let imageCacheBytes = 0;
 const allowedImages = new Set();
+const imageInflight = new Map(); // cache key -> request already running in this process
+const resizeRetryAt = new Map(); // cache key -> retry time after a resize helper failure
 
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+
+// Some feeds send a small thumbnail link (for example -150x84.jpg or ?w=300).
+// Ask for a larger copy of the same picture so the 600 px card copy is sharp.
+// This stays in step with site/worker.js.
+function upgradeSmallImageUrl(u) {
+  try {
+    const url = new URL(u);
+    let big = url.toString();
+    const m = url.pathname.match(/^(.*)-(\d{2,4})x(\d{2,4})(\.(?:jpe?g|png|webp|gif))$/i);
+    if (m && Number(m[2]) > 0 && Number(m[2]) < 500) {
+      url.pathname = m[1] + m[4];
+      big = url.toString();
+    }
+    for (const k of ["w", "width"]) {
+      const v = parseInt(url.searchParams.get(k) || "", 10);
+      if (Number.isFinite(v) && v > 0 && v < 500) {
+        url.searchParams.set(k, "1200");
+        big = url.toString();
+      }
+    }
+    return big;
+  } catch { return u; }
+}
+
+function imageCacheHeaders(type, maxAge, immutable) {
+  return {
+    "Content-Type": type,
+    "Cache-Control": "public, max-age=" + maxAge + (immutable ? ", immutable" : ""),
+    "X-Content-Type-Options": "nosniff"
+  };
+}
+
+function putImageCache(key, type, buf, maxAge, immutable) {
+  const size = buf.byteLength || 0;
+  if (imageCache.has(key)) {
+    const old = imageCache.get(key);
+    imageCacheBytes -= (old && old.buf && old.buf.byteLength) || 0;
+    imageCache.delete(key);
+  }
+  imageCache.set(key, { type, buf, maxAge, immutable });
+  imageCacheBytes += size;
+  while ((imageCacheBytes > IMAGE_CACHE_MAX_BYTES || imageCache.size > 200) && imageCache.size > 0) {
+    const firstKey = imageCache.keys().next().value;
+    const old = imageCache.get(firstKey);
+    imageCacheBytes -= (old && old.buf && old.buf.byteLength) || 0;
+    imageCache.delete(firstKey);
+  }
+}
+
+// Run one image download per cache key in this process, so 8 taps at once do
+// not start 8 copies of the same resize request.
+function imageTask(cacheKey, load) {
+  const running = imageInflight.get(cacheKey);
+  if (running) return running;
+  const task = Promise.resolve().then(load)
+    .then((got) => {
+      if (!got) return null;
+      putImageCache(cacheKey, got.type, got.buf, got.maxAge, got.immutable);
+      return got;
+    })
+    .finally(() => imageInflight.delete(cacheKey));
+  imageInflight.set(cacheKey, task);
+  return task;
+}
+
+// Fetch a resized WebP from wsrv.nl or wp.com Photon, whichever answers first.
+// Same helpers and time budget as site/worker.js.
+async function resizedImage(u, target, w) {
+  const isImageType = (t) => /^image\/(webp|jpeg|jpg|png|avif|gif)$/.test(t);
+  const tryResize = async (src, timeoutMs, ctl) => {
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    try {
+      const r = await fetch(src, {
+        headers: { "User-Agent": BROWSER_UA, Accept: "image/webp,image/*,*/*;q=0.8" },
+        signal: ctl.signal
+      });
+      const type = (r.headers.get("content-type") || "").split(";")[0].trim();
+      if (!r.ok || !isImageType(type)) throw new Error("not an image");
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (buf.byteLength === 0 || buf.byteLength > 4 * 1024 * 1024) throw new Error("bad size");
+      return { type, buf, maxAge: RESIZED_MAX_AGE, immutable: true };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const ctl1 = new AbortController();
+  const ctl2 = new AbortController();
+  const wsrvUrl = "https://wsrv.nl/?url=" + encodeURIComponent(u) + "&w=" + w + "&output=webp&q=60&we";
+  const photonUrl = "https://i0.wp.com/" + target.host + target.pathname + "?w=" + w + "&quality=60&strip=all";
+  const race = [tryResize(wsrvUrl, 5000, ctl1), tryResize(photonUrl, 4500, ctl2)];
+  race.forEach((p) => { p.catch(() => {}); });
+  let got = null;
+  try {
+    got = await Promise.any(race);
+  } catch { got = null; }
+  try { ctl1.abort(); ctl2.abort(); } catch { /* ignore */ }
+  return got;
+}
+
+async function fetchFullImage(u, target, big, bigTarget) {
+  const fetchImage = async (src, referer) => {
+    const r = await fetch(src, {
+      headers: {
+        "User-Agent": BROWSER_UA,
+        Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        ...(referer ? { Referer: referer } : {})
+      },
+      signal: AbortSignal.timeout(15000)
+    });
+    const type = (r.headers.get("content-type") || "").split(";")[0].trim();
+    if (!r.ok || !type.startsWith("image/")) throw new Error("Not an image");
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (buf.length === 0 || buf.length > 8 * 1024 * 1024) throw new Error("Bad image size");
+    return { type, buf, maxAge: FULL_MAX_AGE, immutable: false };
+  };
+  let got;
+  try {
+    got = await fetchImage(big, bigTarget.origin + "/");
+  } catch {
+    if (big !== u) {
+      try { got = await fetchImage(u, target.origin + "/"); } catch { got = undefined; }
+    }
+  }
+  if (!got) {
+    // Some sites block image loads from other servers. The WordPress image
+    // CDN can fetch those for us.
+    got = await fetchImage("https://i0.wp.com/" + target.host + target.pathname + target.search, "");
+  }
+  return got;
+}
+
+// Warm the first pictures of the feed in the background (600 px WebP only),
+// so the first story and the next few swipes hit memory at once. Same small
+// pool size as the Worker.
+async function warmTopImages(items) {
+  const WARM_W = 600;
+  const WARM_MAX = 8;
+  const seen = new Set();
+  const jobs = [];
+  for (const it of items || []) {
+    if (jobs.length >= WARM_MAX) break;
+    if (!it || !it.image) continue;
+    const big = upgradeSmallImageUrl(it.image);
+    if (seen.has(big)) continue;
+    seen.add(big);
+    let target = null;
+    try { target = new URL(big); } catch { continue; }
+    if (!target || !/^https?:$/.test(target.protocol)) continue;
+    jobs.push({ u: it.image, target, big, bigTarget: target });
+  }
+  let next = 0;
+  const runOne = async (job) => {
+    const cacheKey = job.big + "#" + WARM_W;
+    if (imageCache.has(cacheKey)) return;
+    try {
+      if (resizeRetryAt.get(cacheKey) > Date.now()) return;
+      const got = await imageTask(cacheKey, async () => {
+        let res = await resizedImage(job.big, job.bigTarget, WARM_W);
+        if (!res && job.big !== job.u) res = await resizedImage(job.u, job.target, WARM_W);
+        return res;
+      });
+      if (got) resizeRetryAt.delete(cacheKey);
+      else resizeRetryAt.set(cacheKey, Date.now() + 10 * 60 * 1000);
+    } catch { /* warming is optional */ }
+  };
+  const workers = Array.from({ length: Math.min(6, jobs.length) }, async () => {
+    while (next < jobs.length) await runOne(jobs[next++]);
+  });
+  await Promise.all(workers);
+}
 
 function decodeEntities(s) {
   if (!s) return "";
@@ -242,6 +417,15 @@ async function fetchFeed(feed) {
     }
   }
   throw lastErr;
+}
+
+// Video pages (for example GameSpot /videos/...) carry only a short
+// description. Same flag as site/worker.js.
+function isVideoLink(u) {
+  try {
+    const p = new URL(u).pathname;
+    return /\/videos?\//i.test(p);
+  } catch { return false; }
 }
 
 function normalizeLink(u) {
@@ -490,10 +674,10 @@ function extractFromMarkdown(md) {
   return { content, image };
 }
 
-async function fetchArticleViaReader(link) {
+async function fetchArticleViaReader(link, timeoutMs = 10000) {
   const res = await fetch("https://r.jina.ai/" + link, {
     headers: { "User-Agent": BROWSER_UA, Accept: "text/plain" },
-    signal: AbortSignal.timeout(10000)
+    signal: AbortSignal.timeout(timeoutMs)
   });
   if (!res.ok) throw new Error(`Reader HTTP ${res.status}`);
   const md = await res.text();
@@ -501,10 +685,10 @@ async function fetchArticleViaReader(link) {
 }
 
 // Second reader, used when the first one fails (some readers reject Worker IPs).
-async function fetchArticleViaUrlToMarkdown(link) {
+async function fetchArticleViaUrlToMarkdown(link, timeoutMs = 8000) {
   const res = await fetch("https://urltomarkdown.herokuapp.com/?url=" + encodeURIComponent(link), {
     headers: { "User-Agent": BROWSER_UA },
-    signal: AbortSignal.timeout(8000)
+    signal: AbortSignal.timeout(timeoutMs)
   });
   if (!res.ok) throw new Error(`Markdown HTTP ${res.status}`);
   return extractFromMarkdown(await res.text());
@@ -523,13 +707,13 @@ function translateProxyUrl(link) {
   } catch { return ""; }
 }
 
-async function fetchArticleViaTranslateProxy(link) {
+async function fetchArticleViaTranslateProxy(link, timeoutMs = 8000) {
   const prox = translateProxyUrl(link);
   if (!prox) throw new Error("No proxy URL");
   const res = await fetch(prox, {
     headers: { "User-Agent": BROWSER_UA },
     redirect: "follow",
-    signal: AbortSignal.timeout(8000)
+    signal: AbortSignal.timeout(timeoutMs)
   });
   if (!res.ok) throw new Error(`Proxy HTTP ${res.status}`);
   const type = res.headers.get("content-type") || "";
@@ -540,6 +724,7 @@ async function fetchArticleViaTranslateProxy(link) {
 function applyArticle(item, details, fromReader) {
   if (!details) return false;
   let changed = false;
+  const wasFull = !!item.full;
   if (details.content && details.content.length > (item.content || "").length + 40) {
     item.content = details.content;
     changed = true;
@@ -556,6 +741,9 @@ function applyArticle(item, details, fromReader) {
   if (readerText && details.content && details.content.length >= 150) item.full = true;
   if (details.exact) item.full = true;
   if ((item.content || "").length >= 500) item.full = true;
+  if (!!item.full !== wasFull) changed = true;
+  // The light feed JSON is reused; rebuild it when an image or full flag grows.
+  if (changed) lightJsonCache = { data: null, json: "" };
   return changed;
 }
 
@@ -607,7 +795,7 @@ async function completeArticle(item) {
     if (item.full) break;
     if (left() < 700) break;
     try {
-      const details = await withBudget(() => reader(item.link), left());
+      const details = await withBudget(() => reader(item.link, Math.max(800, Math.min(9000, left()))), left());
       if (details.content && details.content.length > 0) {
         trimArticleCache();
         articleCache.set(item.link, Object.assign({}, details, { fromReader: true }));
@@ -685,6 +873,7 @@ function buildFeed(allItems) {
 
     const tags = classify(it, { topic: it.sourceTopic, kind: it.kind });
     kept.push({
+      video: isVideoLink(linkKey),
       id: crypto.createHash("sha1").update(linkKey).digest("hex").slice(0, 12),
       title: it.title,
       link: linkKey,
@@ -703,6 +892,29 @@ function buildFeed(allItems) {
   }
 
   return { items: kept, hiddenSwitch2, hiddenSports };
+}
+
+// Small error counts sent by the page, same key list as site/worker.js.
+const CLIENT_ERROR_KEYS = new Set(["article_timeout", "article_fail", "article_short", "image_fail", "feed_fail", "storage_fail", "sw_fail"]);
+const clientErrors = Object.create(null);
+function noteClientError(k) {
+  if (!CLIENT_ERROR_KEYS.has(k)) return;
+  clientErrors[k] = Math.min(1000000, (clientErrors[k] || 0) + 1);
+}
+
+// Serialize the light feed once per refresh, not on every /api/news hit.
+let lightJsonCache = { data: null, json: "" };
+function lightFeedJson(data) {
+  if (lightJsonCache.data === data) return lightJsonCache.json;
+  const light = {
+    generatedAt: data.generatedAt,
+    hiddenSwitch2: data.hiddenSwitch2,
+    hiddenSports: data.hiddenSports,
+    sources: data.sources,
+    items: data.items.map((it) => Object.assign({}, it, { content: "" }))
+  };
+  lightJsonCache = { data, json: JSON.stringify(light) };
+  return lightJsonCache.json;
 }
 
 async function refresh() {
@@ -751,6 +963,7 @@ async function refresh() {
     cache = { time: Date.now(), data };
     inflight = null;
     enrichAll(built.items).catch(() => {});
+    warmTopImages(built.items).catch(() => {});
     return data;
   })();
   try {
@@ -777,10 +990,86 @@ const MIME = {
   ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
   ".ico": "image/x-icon"
 };
+
+// Static files are small. Keep the bytes and the compressed copies in memory,
+// and re-read only when the file changes. This matches public/_headers.
+const staticCache = new Map();
+const newsCompressed = { json: "", br: null, gzip: null, quality: 4 };
+const COMPRESS_MIN = 512;
+async function loadStatic(filePath) {
+  const st = await fs.promises.stat(filePath);
+  if (!st.isFile()) throw new Error("Not a file");
+  const mtimeMs = Math.floor(st.mtimeMs);
+  const hit = staticCache.get(filePath);
+  if (hit && hit.mtimeMs === mtimeMs && hit.size === st.size) return hit;
+  const buf = await fs.promises.readFile(filePath);
+  const entry = {
+    mtimeMs, size: st.size, buf, br: null, gzip: null, quality: 5,
+    etag: '"' + st.size.toString(16) + "-" + mtimeMs.toString(16) + '"'
+  };
+  staticCache.set(filePath, entry);
+  return entry;
+}
+
+function cacheControlForPath(pathname) {
+  if (pathname === "/" || pathname === "/index.html") return "public, max-age=0, must-revalidate";
+  if (pathname === "/app.js" || pathname === "/style.css") return "public, max-age=60, stale-while-revalidate=604800";
+  if (pathname === "/sw.js") return "no-cache";
+  if (pathname === "/manifest.webmanifest") return "public, max-age=300";
+  if (/^\/icon-[^/]+\.png$/.test(pathname)) return "public, max-age=86400";
+  return "public, max-age=0, must-revalidate";
+}
+
+function acceptsEncoding(header, name) {
+  const m = String(header || "").match(new RegExp("(?:^|,)\\s*" + name + "\\s*(?:;q=([0-9.]+))?", "i"));
+  return !!m && (m[1] === undefined || Number(m[1]) > 0);
+}
+function pickEncoding(req) {
+  const ae = req.headers["accept-encoding"] || "";
+  if (acceptsEncoding(ae, "br")) return "br";
+  if (acceptsEncoding(ae, "gzip")) return "gzip";
+  return "";
+}
+
+// Send a text response with Brotli or gzip when the client accepts it. The
+// compressed copy is cached on the entry object, so repeat hits do no work.
+function sendBody(req, res, status, body, headers, cache) {
+  const type = String(headers["Content-Type"] || "");
+  const canCompress = body.length >= COMPRESS_MIN && /^(text\/|application\/(json|manifest\+json|javascript))/.test(type);
+  const enc = canCompress ? pickEncoding(req) : "";
+  let out = body;
+  if (enc && cache) {
+    if (enc === "br") {
+      if (!cache.br) cache.br = zlib.brotliCompressSync(body, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: cache.quality || 4 } });
+      out = cache.br;
+    } else {
+      if (!cache.gzip) cache.gzip = zlib.gzipSync(body, { level: 6 });
+      out = cache.gzip;
+    }
+  }
+  const h = Object.assign({}, headers, { "Content-Length": out.length });
+  if (canCompress) h["Vary"] = "Accept-Encoding";
+  if (enc) h["Content-Encoding"] = enc;
+  res.writeHead(status, h);
+  res.end(req.method === "HEAD" ? undefined : out);
+}
+
+function sendJson(req, res, status, payload, cache) {
+  const body = Buffer.from(typeof payload === "string" ? payload : JSON.stringify(payload));
+  sendBody(req, res, status, body, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff"
+  }, cache || {});
+}
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -793,17 +1082,11 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === "/api/news") {
       const force = url.searchParams.get("refresh") === "1";
       const data = await getNews(force);
-      // Keep the feed light: article text loads from /api/article. This keeps
-      // /api/news around 70-80 KB and matches the Worker behaviour.
-      const light = {
-        generatedAt: data.generatedAt,
-        hiddenSwitch2: data.hiddenSwitch2,
-        hiddenSports: data.hiddenSports,
-        sources: data.sources,
-        items: data.items.map((it) => Object.assign({}, it, { content: "" }))
-      };
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(JSON.stringify(light));
+      // Keep the feed light: article text loads from /api/article. The JSON
+      // and its compressed copies are reused until the next feed refresh.
+      const json = lightFeedJson(data);
+      if (newsCompressed.json !== json) { newsCompressed.json = json; newsCompressed.br = null; newsCompressed.gzip = null; }
+      sendJson(req, res, 200, json, newsCompressed);
       return;
     }
 
@@ -812,13 +1095,11 @@ const server = http.createServer(async (req, res) => {
       const data = await getNews(false);
       const item = data.items.find((it) => it.id === id);
       if (!item) {
-        res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ error: "Story not found" }));
+        sendJson(req, res, 404, { error: "Story not found" });
         return;
       }
       const result = await completeArticle(item);
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(JSON.stringify({ id: item.id, content: item.content, image: item.image, full: !!item.full, ok: !!(result && result.ok) }));
+      sendJson(req, res, 200, { id: item.id, content: item.content, image: item.image, full: !!item.full, ok: !!(result && result.ok) });
       return;
     }
 
@@ -826,6 +1107,34 @@ const server = http.createServer(async (req, res) => {
       const u = url.searchParams.get("u") || "";
       let target = null;
       try { target = new URL(u); } catch { target = null; }
+      if (!target || !/^https?:$/.test(target.protocol)) {
+        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Not found");
+        return;
+      }
+      const wRaw = parseInt(url.searchParams.get("w") || "", 10);
+      const w = Number.isFinite(wRaw) && wRaw >= 120 && wRaw <= 1600 ? wRaw : 0;
+      // A small feed thumbnail is swapped for a larger copy of the same
+      // picture. Same rule and cache key as site/worker.js.
+      const big = upgradeSmallImageUrl(u);
+      let bigTarget = target;
+      if (big !== u) { try { bigTarget = new URL(big); } catch { bigTarget = target; } }
+      const cacheKey = w ? big + "#" + w : big;
+      const sendImage = (got) => {
+        const headers = imageCacheHeaders(got.type, got.maxAge, got.immutable);
+        headers["Content-Length"] = got.buf.byteLength;
+        res.writeHead(200, headers);
+        res.end(req.method === "HEAD" ? undefined : got.buf);
+      };
+
+      // Memory first, then the allow-list. Only allowed images are stored.
+      const memHit = imageCache.get(cacheKey);
+      if (memHit) {
+        imageCache.delete(cacheKey);
+        imageCache.set(cacheKey, memHit);
+        sendImage(memHit);
+        return;
+      }
       if (!allowedImages.has(u)) {
         // A story without a feed picture can get one from its article page.
         // The page sends the story id with the image request, so allow it when
@@ -843,57 +1152,49 @@ const server = http.createServer(async (req, res) => {
           }
         }
       }
-      if (!target || !/^https?:$/.test(target.protocol) || !allowedImages.has(u)) {
+      if (!allowedImages.has(u)) {
         res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
         res.end("Not found");
         return;
       }
-      const hit = imageCache.get(u);
-      if (hit) {
-        res.writeHead(200, { "Content-Type": hit.type, "Cache-Control": "public, max-age=3600" });
-        res.end(hit.buf);
-        return;
-      }
       try {
-        const fetchImage = async (src, referer) => {
-          const r = await fetch(src, {
-            headers: {
-              "User-Agent": BROWSER_UA,
-              Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-              ...(referer ? { Referer: referer } : {})
-            },
-            signal: AbortSignal.timeout(15000)
-          });
-          const type = (r.headers.get("content-type") || "").split(";")[0].trim();
-          if (!r.ok || !type.startsWith("image/")) throw new Error("Not an image");
-          const buf = Buffer.from(await r.arrayBuffer());
-          if (buf.length === 0 || buf.length > 8 * 1024 * 1024) throw new Error("Bad image size");
-          return { type, buf };
-        };
-        let got;
-        try {
-          got = await fetchImage(u, target.origin + "/");
-        } catch {
-          // Some sites block image loads from other servers. The WordPress image
-          // CDN can fetch those for us.
-          got = await fetchImage("https://i0.wp.com/" + target.host + target.pathname + target.search, "");
+        let got = null;
+        if (w) {
+          const retryAllowed = !(resizeRetryAt.get(cacheKey) > Date.now());
+          if (retryAllowed) {
+            try {
+              got = await imageTask(cacheKey, async () => {
+                let resized = await resizedImage(big, bigTarget, w);
+                if (!resized && big !== u) resized = await resizedImage(u, target, w);
+                return resized;
+              });
+            } catch { got = null; }
+            if (got) resizeRetryAt.delete(cacheKey);
+            else {
+              resizeRetryAt.set(cacheKey, Date.now() + 10 * 60 * 1000);
+              if (resizeRetryAt.size > 500) {
+                const now = Date.now();
+                for (const [k, t] of resizeRetryAt) if (t <= now) resizeRetryAt.delete(k);
+              }
+            }
+          }
         }
-        const gotSize = got.buf.length;
-        if (imageCache.has(u)) {
-          const old = imageCache.get(u);
-          imageCacheBytes -= (old && old.buf && old.buf.length) || 0;
-          imageCache.delete(u);
+        // Full-size copy: direct image (larger link first), then wp.com.
+        // It has its own cache key, so a resize outage never pins a big
+        // non-immutable file in the resized slot forever.
+        if (!got) {
+          const fullKey = big;
+          const fullHit = imageCache.get(fullKey);
+          if (fullHit) {
+            imageCache.delete(fullKey);
+            imageCache.set(fullKey, fullHit);
+            got = fullHit;
+          } else {
+            got = await imageTask(fullKey, () => fetchFullImage(u, target, big, bigTarget));
+          }
         }
-        while ((imageCacheBytes + gotSize > IMAGE_CACHE_MAX_BYTES || imageCache.size >= 200) && imageCache.size > 0) {
-          const firstKey = imageCache.keys().next().value;
-          const old = imageCache.get(firstKey);
-          imageCacheBytes -= (old && old.buf && old.buf.length) || 0;
-          imageCache.delete(firstKey);
-        }
-        imageCache.set(u, got);
-        imageCacheBytes += gotSize;
-        res.writeHead(200, { "Content-Type": got.type, "Cache-Control": "public, max-age=3600" });
-        res.end(got.buf);
+        if (!got) throw new Error("No image");
+        sendImage(got);
       } catch {
         res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
         res.end("Could not load image");
@@ -906,41 +1207,70 @@ const server = http.createServer(async (req, res) => {
         const data = await getNews(false);
         const failed = (data.sources || []).filter((s) => !s.ok);
         const ok = failed.length === 0 && (data.items || []).length > 0;
-        res.writeHead(ok ? 200 : 503, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-        res.end(JSON.stringify({
+        sendJson(req, res, ok ? 200 : 503, {
           ok,
           generatedAt: data.generatedAt,
           stories: (data.items || []).length,
           sources: (data.sources || []).map((s) => ({ name: s.name, ok: s.ok, count: s.count })),
           failed: failed.map((s) => s.name),
-          client: {}
-        }));
+          client: Object.assign({}, clientErrors)
+        });
       } catch (err) {
-        res.writeHead(503, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-        res.end(JSON.stringify({ ok: false, error: String(err && err.message || err) }));
+        sendJson(req, res, 503, { ok: false, error: String(err && err.message || err) });
       }
       return;
     }
 
-    let filePath = path.join(PUBLIC_DIR, url.pathname === "/" ? "index.html" : url.pathname);
-    if (!filePath.startsWith(PUBLIC_DIR)) {
+    if (url.pathname === "/api/report") {
+      noteClientError(url.searchParams.get("k") || "");
+      res.writeHead(204, { "Cache-Control": "no-store" });
+      res.end();
+      return;
+    }
+
+    if (url.pathname.startsWith("/api/")) {
+      sendJson(req, res, 404, { error: "Not found" });
+      return;
+    }
+
+    let relPath;
+    try { relPath = url.pathname === "/" ? "index.html" : decodeURIComponent(url.pathname).replace(/^\/+/, ""); }
+    catch { res.writeHead(400); res.end("Bad request"); return; }
+    const filePath = path.resolve(PUBLIC_DIR, relPath);
+    if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + path.sep)) {
       res.writeHead(403); res.end("Forbidden"); return;
     }
-    fs.readFile(filePath, (err, buf) => {
-      if (err) {
-        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-        res.end("Not found");
-        return;
-      }
-      res.writeHead(200, {
-        "Content-Type": MIME[path.extname(filePath)] || "application/octet-stream",
-        "Cache-Control": "no-cache"
-      });
-      res.end(buf);
-    });
+    let entry;
+    try { entry = await loadStatic(filePath); } catch {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Not found");
+      return;
+    }
+    const staticHeaders = {
+      "Content-Type": MIME[path.extname(filePath).toLowerCase()] || "application/octet-stream",
+      "Cache-Control": cacheControlForPath(url.pathname),
+      "ETag": entry.etag,
+      "Last-Modified": new Date(entry.mtimeMs).toUTCString(),
+      "X-Content-Type-Options": "nosniff"
+    };
+    const inm = req.headers["if-none-match"];
+    const ims = Date.parse(req.headers["if-modified-since"] || "");
+    const fresh = inm
+      ? inm.trim() === "*" || inm.split(",").some((tag) => { const t = tag.trim(); return t === entry.etag || t === "W/" + entry.etag; })
+      : Number.isFinite(ims) && entry.mtimeMs <= ims + 999;
+    if (fresh) {
+      const h = Object.assign({}, staticHeaders, { "Vary": "Accept-Encoding" });
+      delete h["Content-Type"];
+      delete h["Last-Modified"];
+      delete h["X-Content-Type-Options"];
+      res.writeHead(304, h);
+      res.end();
+      return;
+    }
+    sendBody(req, res, 200, entry.buf, staticHeaders, entry);
   } catch (err) {
-    res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ error: String(err && err.message || err) }));
+    if (!res.headersSent) sendJson(req, res, 500, { error: String(err && err.message || err) });
+    else res.end();
   }
 });
 
