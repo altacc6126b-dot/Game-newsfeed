@@ -114,6 +114,7 @@
   let state = FEEDS[activeFeedId];
   let feedSwitching = false;
 
+  let deferPreload = false;
   let suppressClickUntil = 0;
   // A quick second tap (double tap) must not close a just-opened article or
   // hide a second story.
@@ -381,6 +382,12 @@
     return "/api/img?u=" + encodeURIComponent(src) + "&w=" + thumbWidth() + hq + id;
   }
 
+  // Run a task after the screen has painted. Two frames wait for the paint,
+  // the short timer keeps the work out of the fast local-network window.
+  function afterFirstPaint(fn) {
+    requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(fn, 350)));
+  }
+
   let lastHudH = -1;
   function syncHudHeight() {
     const h = hudEl.offsetHeight;
@@ -391,12 +398,13 @@
 
   // The card image uses a small resized copy from /api/img. If that fails,
   // try the direct image, then the full-size image through /api/img.
-  function attachImageFallback(img, src) {
+  function attachImageFallback(img, src, onFail) {
     img.addEventListener("error", () => {
       const step = img.dataset.retried || "0";
       if (!src || step === "2") {
         img.style.display = "none";
         report("image_fail");
+        if (typeof onFail === "function") onFail();
         return;
       }
       if (step === "0") {
@@ -917,15 +925,41 @@
 
   /* ===== Story view ===== */
 
-  function buildPhoto(item) {
+  // Tells the reader if a story picture is still loading, or if the story
+  // really has no picture (in the feed or after all image fallbacks failed).
+  function buildMediaState(kind) {
+    const box = document.createElement("div");
+    if (kind === "loading") {
+      box.className = "media-state media-state-loading";
+      box.setAttribute("role", "status");
+      box.setAttribute("aria-label", "Loading image");
+      const sp = document.createElement("span");
+      sp.className = "spinner";
+      sp.setAttribute("aria-hidden", "true");
+      const label = document.createElement("span");
+      label.textContent = "Loading image\u2026";
+      box.append(sp, label);
+    } else {
+      box.className = "media-state media-state-none";
+      box.textContent = "No image";
+    }
+    return box;
+  }
+
+  function buildPhoto(item, state) {
     const img = document.createElement("img");
     img.className = "photo";
     img.alt = "";
     img.decoding = "async";
     img.referrerPolicy = "no-referrer";
     img.fetchPriority = "high";
+    if (state) {
+      img.addEventListener("load", () => { if (state.isConnected) state.remove(); });
+    }
+    attachImageFallback(img, item.image, () => {
+      if (state && state.isConnected) state.replaceWith(buildMediaState("none"));
+    });
     img.src = thumbUrl(item.image, item);
-    attachImageFallback(img, item.image);
     return img;
   }
 
@@ -1017,7 +1051,13 @@
 
     const media = document.createElement("div");
     media.className = "story-media";
-    if (item.image) media.appendChild(buildPhoto(item));
+    if (item.image) {
+      const state = buildMediaState("loading");
+      media.appendChild(buildPhoto(item, state));
+      media.appendChild(state);
+    } else {
+      media.appendChild(buildMediaState("none"));
+    }
     story.appendChild(media);
 
     const body = document.createElement("div");
@@ -1152,7 +1192,18 @@
     }
     feedEl.appendChild(story);
     scheduleLate();
-    preloadNear(items, state.index);
+    if (deferPreload) {
+      deferPreload = false;
+      // The first story is on screen; warm the next pictures after the paint
+      // so they do not share the link with the main picture.
+      afterFirstPaint(() => {
+        if (!state.data) return;
+        const list = currentItems();
+        if (list.length) preloadNear(list, state.index);
+      });
+    } else {
+      preloadNear(items, state.index);
+    }
     runLate("prefetchNext", [items, state.index]);
     if (state.expanded) runLate("loadFullArticle", [item]);
   }
@@ -1651,7 +1702,9 @@
       fs.data = data;
       fs.loadedAt = Date.now();
       invalidateItems(false, fs);
-      saveFeedCache(data, fs);
+      // The phone cache is not needed for the first paint. Write it after the
+      // screen has the first story, so its JSON work is not in the boot path.
+      afterFirstPaint(() => { if (fs.data === data) saveFeedCache(data, fs); });
 
       // Count stories that were published since the last visit or the last refresh.
       const seenBefore = fs.lastSeen;
@@ -1693,6 +1746,7 @@
         if (idxEl && list.length) idxEl.textContent = (fs.index + 1) + " / " + list.length;
       } else {
         fs.expanded = false;
+        if (!hadData) deferPreload = true;
         renderDeck();
       }
     } catch (err) {
