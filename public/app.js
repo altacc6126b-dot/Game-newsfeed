@@ -1293,7 +1293,7 @@
           })
           .finally(() => state.prefetching.delete(it.id));
       });
-    }, 120);
+    }, 500);
   }
 
   /* ===== Open and close the full article ===== */
