@@ -46,8 +46,6 @@ const aiFeeds = [
   { name: "TechCrunch AI", url: "https://feeds.feedburner.com/TechCrunch/AI", kind: "news", topic: "cheap", aiOnly: true },
   { name: "The Verge AI", url: "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml", kind: "news", topic: "cheap", aiOnly: true },
   { name: "MarkTechPost", url: "https://www.marktechpost.com/feed/", kind: "news", topic: "cheap", aiOnly: true },
-  { name: "Unite.AI", url: "https://www.unite.ai/feed/", kind: "news", topic: "cheap", aiOnly: true },
-  { name: "SiliconANGLE AI", url: "https://siliconangle.com/category/ai/feed/", kind: "news", topic: "cheap", aiOnly: true },
 
   // Pricing, deals and promotions
   { name: "Vercel Blog", url: "https://vercel.com/blog/rss.xml", kind: "news", topic: "pricing", aiOnly: true },
@@ -62,8 +60,6 @@ const aiFeeds = [
   { name: "Zed Blog", url: "https://zed.dev/blog.rss", kind: "news", topic: "agents", aiOnly: true },
   { name: "Latent Space", url: "https://www.latent.space/feed", kind: "news", topic: "agents", aiOnly: true },
   { name: "JetBrains AI Blog", url: "https://blog.jetbrains.com/ai/feed/", kind: "news", topic: "agents" },
-  { name: "InfoQ AI/ML", url: "https://feed.infoq.com/ai-ml-data-eng/", kind: "news", topic: "agents", aiOnly: true },
-  { name: "The New Stack AI", url: "https://thenewstack.io/category/ai/feed/", kind: "news", topic: "agents", aiOnly: true },
 
   // Android apps, web apps and beginner friendly tools
   { name: "Android Authority", url: "https://www.androidauthority.com/feed/", kind: "news", topic: "apps", aiOnly: true },

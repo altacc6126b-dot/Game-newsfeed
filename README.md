@@ -13,7 +13,7 @@ search, cached feed and phone article cache. Your text size is shared.
 ## What it does
 
 - Gaming: 18 sources (13 news feeds, 5 deal feeds), refreshed every 10 minutes.
-- AI: 26 sources (25 news feeds, 1 deal feed): cheap and strong models, pricing and deals
+- AI: 22 sources (21 news feeds, 1 deal feed): cheap and strong models, pricing and deals
   (Vercel, Freebuff and others), coding agents for beginners, Android and web app tools, and
   AI promotions. General tech sources keep only stories that talk about AI.
 - Duplicates are dropped: same link, near-identical title, and the same game deal from

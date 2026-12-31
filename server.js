@@ -214,7 +214,7 @@ async function fetchFullImage(u, target, big, bigTarget) {
 // pool size as the Worker.
 async function warmTopImages(items) {
   const WARM_W = 600;
-  const WARM_MAX = 8;
+  const WARM_MAX = 6;
   const seen = new Set();
   const jobs = [];
   for (const it of items || []) {
