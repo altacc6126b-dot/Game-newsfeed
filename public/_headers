@@ -1,5 +1,7 @@
 /app.js
   Cache-Control: public, max-age=60, stale-while-revalidate=604800
+/app-late.js
+  Cache-Control: public, max-age=60, stale-while-revalidate=604800
 /style.css
   Cache-Control: public, max-age=60, stale-while-revalidate=604800
 /sw.js

@@ -1,8 +1,42 @@
 # On hold: next performance pass (LCP render delay)
 
-Status: second pass done (inline page CSS, see below). This file is the
-hand-off note for a new chat. It is safe to edit or delete after the next
-pass is done.
+Status: third pass done (split app.js into boot + late, see below). This file
+is the hand-off note for a new chat. It is safe to edit or delete after the
+next pass is done.
+
+## Third pass (split app.js)
+
+`public/app.js` is now only the boot code (state, tabs, story card, gestures,
+image preload). The article view, info panel, coming soon list, share/trailer
+links and background article prefetch moved to `public/app-late.js`. Boot code
+reaches it through `window.__dgfBoot` and `runLate()`. The late file loads
+after the first story paints (two frames and a task); a tap before it loads is
+queued and runs as soon as it installs. `sw.js` caches it (version v17) and
+`server.js` / `public/_headers` give it the same cache lifetime as `app.js`.
+The UI, layout and gestures are unchanged.
+
+Measured with Lighthouse mobile runs (3 each, median, local Node server, warm
+feed, same first story `547c225662b4`):
+
+| Metric | Before | After |
+| --- | --- | --- |
+| FCP | 1149.15 ms | 1113.72 ms |
+| LCP | 2003.54 ms | 1830.42 ms |
+| TBT | 205.29 ms | 325.00 ms |
+| CLS | 0.0004336 | 0.0005576 |
+| Speed Index | 1567.59 ms | 1382.63 ms |
+| TTI | 2151.22 ms | 2041.22 ms |
+| Performance score | 0.94 | 0.92 |
+| Requests | 11 | 12 |
+
+LCP improved by about 170 ms and Speed Index/TTI also improved. TBT rose
+because the late file now parses and runs after the first paint, inside the
+TBT window. CLS was 0.0004336 or 0.0005576 in earlier runs of the same page too (run
+variance); browser smoke measured 0.0. Browser smoke test passed: story, image,
+swipe up/left/right, article sheet open/close (tap, Escape), A+ text size,
+info panel open/close (click, Escape), tab switch, Coming soon list and row
+tap, share button toast, save, hide/undo, no console errors. Search input and
+the Worker deployment were not checked (same sandbox limits as above).
 
 ## Second pass (inline page CSS)
 

@@ -1256,7 +1256,7 @@ async function loadStatic(filePath) {
 
 function cacheControlForPath(pathname) {
   if (pathname === "/" || pathname === "/index.html") return "public, max-age=0, must-revalidate";
-  if (pathname === "/app.js" || pathname === "/style.css") return "public, max-age=60, stale-while-revalidate=604800";
+  if (pathname === "/app.js" || pathname === "/app-late.js" || pathname === "/style.css") return "public, max-age=60, stale-while-revalidate=604800";
   if (pathname === "/sw.js") return "no-cache";
   if (pathname === "/manifest.webmanifest") return "public, max-age=300";
   if (/^\/icon-[^/]+\.png$/.test(pathname)) return "public, max-age=86400";
