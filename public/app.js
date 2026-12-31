@@ -273,11 +273,28 @@
   // photo and the article photo, so opening a story needs no new download.
   function thumbWidth() { return 600; }
 
+  // A small feed thumbnail (for example -150x84.jpg or ?w=300) gets a larger
+  // copy from the Worker. The extra hq=1 also keeps the old soft picture out
+  // of the browser cache, so the sharp copy is fetched once.
+  function isSmallImageUrl(src) {
+    try {
+      const url = new URL(src, location.href);
+      const m = url.pathname.match(/^(.*)-(\d{2,4})x(\d{2,4})(\.(?:jpe?g|png|webp|gif))$/i);
+      if (m && Number(m[2]) > 0 && Number(m[2]) < 500) return true;
+      for (const k of ["w", "width"]) {
+        const v = parseInt(url.searchParams.get(k) || "", 10);
+        if (Number.isFinite(v) && v > 0 && v < 500) return true;
+      }
+    } catch (e) { /* not a full link */ }
+    return false;
+  }
+
   // The story id lets the Worker allow a picture found on the article page
   // (it may come from the same site as the story even when the feed had none).
   function thumbUrl(src, item) {
     const id = item && item.id ? "&id=" + encodeURIComponent(item.id) : "";
-    return "/api/img?u=" + encodeURIComponent(src) + "&w=" + thumbWidth() + id;
+    const hq = isSmallImageUrl(src) ? "&hq=1" : "";
+    return "/api/img?u=" + encodeURIComponent(src) + "&w=" + thumbWidth() + hq + id;
   }
 
   let lastHudH = -1;

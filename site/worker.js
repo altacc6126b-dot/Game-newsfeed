@@ -919,6 +919,31 @@ async function resizedImage(u, target, w) {
   return got;
 }
 
+// Some feeds send a small thumbnail link (for example -150x84.jpg or ?w=300).
+// Ask for the same picture in a larger size, so the 600 px card copy is sharp.
+// Only well-known shapes are changed: a WordPress size suffix under 500 px,
+// and a w or width query value under 500. The caller falls back to the
+// original link when the larger copy cannot be loaded.
+function upgradeSmallImageUrl(u) {
+  try {
+    const url = new URL(u);
+    let big = url.toString();
+    const m = url.pathname.match(/^(.*)-(\d{2,4})x(\d{2,4})(\.(?:jpe?g|png|webp|gif))$/i);
+    if (m && Number(m[2]) > 0 && Number(m[2]) < 500) {
+      url.pathname = m[1] + m[4];
+      big = url.toString();
+    }
+    for (const k of ["w", "width"]) {
+      const v = parseInt(url.searchParams.get(k) || "", 10);
+      if (Number.isFinite(v) && v > 0 && v < 500) {
+        url.searchParams.set(k, "1200");
+        big = url.toString();
+      }
+    }
+    return big;
+  } catch { return u; }
+}
+
 // Warm the edge cache with the first pictures of the feed, 600 px WebP only
 // (the size the page asks for). A small pool of 4 keeps the load light.
 async function warmTopImages(items) {
@@ -929,12 +954,14 @@ async function warmTopImages(items) {
   const jobs = [];
   for (const it of items || []) {
     if (jobs.length >= WARM_MAX) break;
-    if (!it || !it.image || seen.has(it.image)) continue;
-    seen.add(it.image);
+    if (!it || !it.image) continue;
+    const big = upgradeSmallImageUrl(it.image);
+    if (seen.has(big)) continue;
+    seen.add(big);
     let target = null;
-    try { target = new URL(it.image); } catch { continue; }
+    try { target = new URL(big); } catch { continue; }
     if (!target || !/^https?:$/.test(target.protocol)) continue;
-    jobs.push({ u: it.image, target });
+    jobs.push({ u: big, target });
   }
   let next = 0;
   const runOne = async (job) => {
@@ -1129,7 +1156,12 @@ async function handleApi(request, url, ctx) {
     }
     const wRaw = parseInt(url.searchParams.get("w") || "", 10);
     const w = Number.isFinite(wRaw) && wRaw >= 120 && wRaw <= 1600 ? wRaw : 0;
-    const cacheKey = w ? u + "#" + w : u;
+    // A small feed thumbnail is swapped for a larger copy of the same picture.
+    // The cache key follows that larger link, so an old soft copy is not reused.
+    const big = upgradeSmallImageUrl(u);
+    let bigTarget = target;
+    if (big !== u) { try { bigTarget = new URL(big); } catch { bigTarget = target; } }
+    const cacheKey = w ? big + "#" + w : big;
     const RESIZED_MAX_AGE = 604800;
     const FULL_MAX_AGE = 86400;
 
@@ -1176,7 +1208,9 @@ async function handleApi(request, url, ctx) {
     // Try wsrv.nl first, then wp.com Photon as a second resize helper, so one
     // outside service cannot slow the feed. If both fail, send the full image.
     if (w) {
-      const got = await resizedImage(u, target, w);
+      let got = await resizedImage(big, bigTarget, w);
+      // The larger copy did not load: use the feed link as it came.
+      if (!got && big !== u) got = await resizedImage(u, target, w);
       if (got) {
         putImageCache(cacheKey, got.type, got.buf);
         writeImageEdge(ctx, cacheKey, got.type, got.buf, RESIZED_MAX_AGE);
@@ -1201,10 +1235,13 @@ async function handleApi(request, url, ctx) {
       };
       let got;
       try {
-        got = await fetchImage(u, target.origin + "/");
+        got = await fetchImage(big, bigTarget.origin + "/");
       } catch {
-        got = await fetchImage("https://i0.wp.com/" + target.host + target.pathname + target.search, "");
+        if (big !== u) {
+          try { got = await fetchImage(u, target.origin + "/"); } catch { got = undefined; }
+        }
       }
+      if (!got) got = await fetchImage("https://i0.wp.com/" + target.host + target.pathname + target.search, "");
       putImageCache(cacheKey, got.type, got.buf);
       writeImageEdge(ctx, cacheKey, got.type, got.buf, FULL_MAX_AGE);
       return new Response(got.buf, { headers: { "Content-Type": got.type, "Cache-Control": "public, max-age=" + FULL_MAX_AGE } });
