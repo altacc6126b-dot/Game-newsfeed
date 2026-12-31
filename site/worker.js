@@ -1263,6 +1263,23 @@ function firstStoryImageLink(items) {
   return "</api/img?u=" + encodeURIComponent(first.image) + "&w=600" + hq + id + ">; rel=preload; as=image; fetchpriority=high";
 }
 
+// The page CSS goes inside index.html as a <style> block, so neither the
+// first paint nor the deferred app.js waits for a second stylesheet request.
+// Same helper text as server.js.
+function inlineCssIntoIndexHtml(html, css) {
+  const styleTag = "<style>\n" + css + "\n</style>";
+  return html.replace(/[ \t]*<link\b[^>]*href="\/style\.css"[^>]*>[ \t]*\r?\n?/gi, (tag) => {
+    if (!/\brel=["']stylesheet["']/i.test(tag)) return "";
+    return styleTag + "\n";
+  });
+}
+
+function shortHash(s) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(16);
+}
+
 // Warm the edge cache with the first pictures of the feed, 600 px WebP only
 // (the size the page asks for). A small pool of 4 keeps the load light.
 async function warmTopImages(items) {
@@ -1737,6 +1754,40 @@ async function pageImagePreloadLink(request, res) {
   return data ? firstStoryImageLink(data.items) : "";
 }
 
+// Serve the page with style.css inlined. The ETag covers both files, so a
+// cached page still revalidates when the CSS changes. Returns null when the
+// asset fetch did not give a normal HTML page, so the caller can serve it as is.
+async function serveIndexWithInlineCss(request, env) {
+  if (request.method !== "GET" && request.method !== "HEAD") return null;
+  const pageRes = await env.ASSETS.fetch(new Request(request.url, { method: "GET" }));
+  if (pageRes.status !== 200) return null;
+  const type = (pageRes.headers.get("content-type") || "").toLowerCase();
+  if (type && !type.includes("text/html")) return null;
+  let html, css = "";
+  try { html = await pageRes.text(); } catch { return null; }
+  try {
+    const cssRes = await env.ASSETS.fetch(new Request(new URL("/style.css", request.url).toString(), { method: "GET" }));
+    if (cssRes && cssRes.ok) css = await cssRes.text();
+  } catch { /* the page still works from the stylesheet link */ }
+  if (!css) return null;
+  const body = inlineCssIntoIndexHtml(html, css);
+  const etag = '"' + shortHash(body) + '"';
+  const headers = new Headers();
+  const typeHeader = pageRes.headers.get("content-type");
+  if (typeHeader) headers.set("Content-Type", typeHeader);
+  const cc = pageRes.headers.get("cache-control");
+  if (cc) headers.set("Cache-Control", cc);
+  headers.set("ETag", etag);
+  headers.set("X-Content-Type-Options", "nosniff");
+  const link = await pageImagePreloadLink(request, pageRes);
+  if (link) headers.set("Link", link);
+  const inm = request.headers.get("if-none-match") || "";
+  if (inm.split(",").some((tag) => { const t = tag.trim(); return t === etag || t === "W/" + etag; })) {
+    return new Response(null, { status: 304, headers });
+  }
+  return new Response(request.method === "HEAD" ? null : body, { status: 200, headers });
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -1746,16 +1797,11 @@ export default {
       }
       return handleApi(request, url, ctx);
     }
-    const res = await env.ASSETS.fetch(request);
     if (url.pathname === "/" || url.pathname === "/index.html") {
-      const link = await pageImagePreloadLink(request, res);
-      if (link) {
-        const headers = new Headers(res.headers);
-        headers.set("Link", link);
-        return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
-      }
+      const page = await serveIndexWithInlineCss(request, env);
+      if (page) return page;
     }
-    return res;
+    return env.ASSETS.fetch(request);
   },
   async scheduled(event, env) {
     const result = await runHealthCheck(env);

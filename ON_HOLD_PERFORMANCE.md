@@ -1,8 +1,44 @@
 # On hold: next performance pass (LCP render delay)
 
-Status: parked on 2026-12-31 because of token limits. No work in progress.
-This file is the hand-off note for a new chat. It is safe to edit or delete
-after the next pass is done.
+Status: second pass done (inline page CSS, see below). This file is the
+hand-off note for a new chat. It is safe to edit or delete after the next
+pass is done.
+
+## Second pass (inline page CSS)
+
+Boot-path audit findings (Lighthouse mobile trace): the first story image was
+ready early, but the story card waited for `app.js` and `/api/news`; `style.css`
+was a separate render-blocking request, and deferred `app.js` also waited for
+it. The first card build also does a forced layout in `syncHudHeight` (about
+95 ms unthrottled here); removing it caused CLS 0.016, so it stays.
+
+Change: `server.js` and `site/worker.js` now put the CSS from `public/style.css`
+into `index.html` as a `<style>` block. `public/` files were not changed.
+The merged page is cached and compressed in the Node server and its ETag covers
+both files; the Worker builds the same page and uses a hash ETag (304 tested
+with a mock ASSETS binding, not live).
+
+Measured with paired Lighthouse mobile runs (3 runs each, median, local Node
+server on a private port, same first story `547c225662b4`, warm feed):
+
+| Metric | Before | After |
+| --- | --- | --- |
+| FCP | 1280.48 ms | 1149.15 ms |
+| LCP | 2034.85 ms | 2003.54 ms |
+| TBT | 239.00 ms | 205.29 ms |
+| CLS | 0.0005576 | 0.0004336 |
+| Speed Index | 1510.07 ms | 1567.59 ms |
+| TTI | 2212.71 ms | 2151.22 ms |
+| Performance score | 0.94 | 0.94 |
+| Requests | 12 | 11 |
+| Transfer (bytes) | 149207 | 148463 |
+
+LCP is only slightly better and within run-to-run noise; FCP, TBT and TTI
+improved in this sample. Headless Chrome in this sandbox is noisy and has no
+system fonts, so test timings vary a lot between runs. Browser smoke test
+passed (story, swipe, article sheet, text size, info panel, tab, AI feed
+switch, save, hide/undo, no console errors). Search input was not checked
+(sandbox input crash). The Worker path was not deployed or live-tested.
 
 ## What is already done
 

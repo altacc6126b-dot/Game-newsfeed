@@ -1263,6 +1263,38 @@ function cacheControlForPath(pathname) {
   return "public, max-age=0, must-revalidate";
 }
 
+// The page CSS goes inside index.html as a <style> block, so neither the
+// first paint nor the deferred app.js waits for a second stylesheet request.
+// Same helper text as site/worker.js.
+function inlineCssIntoIndexHtml(html, css) {
+  const styleTag = "<style>\n" + css + "\n</style>";
+  return html.replace(/[ \t]*<link\b[^>]*href="\/style\.css"[^>]*>[ \t]*\r?\n?/gi, (tag) => {
+    if (!/\brel=["']stylesheet["']/i.test(tag)) return "";
+    return styleTag + "\n";
+  });
+}
+
+// Rebuild the page with the inline CSS only when index.html or style.css
+// changes. The merged entry is compressed once, like other static files.
+const inlineIndexCache = { key: "", entry: null };
+async function loadIndexWithInlineCss(indexEntry) {
+  try {
+    const cssEntry = await loadStatic(path.join(PUBLIC_DIR, "style.css"));
+    const key = indexEntry.mtimeMs + ":" + indexEntry.size + ":" + cssEntry.mtimeMs + ":" + cssEntry.size;
+    if (inlineIndexCache.key === key && inlineIndexCache.entry) return inlineIndexCache.entry;
+    const html = inlineCssIntoIndexHtml(indexEntry.buf.toString("utf8"), cssEntry.buf.toString("utf8"));
+    const buf = Buffer.from(html, "utf8");
+    const entry = {
+      mtimeMs: Math.max(indexEntry.mtimeMs, cssEntry.mtimeMs),
+      size: buf.length, buf, br: null, gzip: null, quality: 5,
+      etag: '"' + buf.length.toString(16) + "-" + key.replace(/:/g, "-") + '"'
+    };
+    inlineIndexCache.key = key;
+    inlineIndexCache.entry = entry;
+    return entry;
+  } catch { return indexEntry; }
+}
+
 function acceptsEncoding(header, name) {
   const m = String(header || "").match(new RegExp("(?:^|,)\\s*" + name + "\\s*(?:;q=([0-9.]+))?", "i"));
   return !!m && (m[1] === undefined || Number(m[1]) > 0);
@@ -1515,6 +1547,7 @@ const server = http.createServer(async (req, res) => {
       res.end("Not found");
       return;
     }
+    if (relPath === "index.html") entry = await loadIndexWithInlineCss(entry);
     const staticHeaders = {
       "Content-Type": MIME[path.extname(filePath).toLowerCase()] || "application/octet-stream",
       "Cache-Control": cacheControlForPath(url.pathname),
