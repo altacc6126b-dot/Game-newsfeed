@@ -64,6 +64,32 @@ function upgradeSmallImageUrl(u) {
   } catch { return u; }
 }
 
+// True when a feed link is a small thumbnail, so the card asks for &hq=1.
+// Same rule as public/app.js, so the preload URL matches the img src.
+function isSmallImageUrl(src) {
+  try {
+    const url = new URL(src);
+    const m = url.pathname.match(/^(.*)-(\d{2,4})x(\d{2,4})(\.(?:jpe?g|png|webp|gif))$/i);
+    if (m && Number(m[2]) > 0 && Number(m[2]) < 500) return true;
+    for (const k of ["w", "width"]) {
+      const v = parseInt(url.searchParams.get(k) || "", 10);
+      if (Number.isFinite(v) && v > 0 && v < 500) return true;
+    }
+  } catch { /* not a full link */ }
+  return false;
+}
+
+// First story picture, in the same URL shape as public/app.js thumbUrl().
+// The HTML response sends it as a preload, so the first visit starts the
+// main picture before /app.js and /api/news finish. Same as site/worker.js.
+function firstStoryImageLink(items) {
+  const first = (items || []).find((it) => it && it.image && /^https?:\/\//i.test(it.image));
+  if (!first) return "";
+  const hq = isSmallImageUrl(first.image) ? "&hq=1" : "";
+  const id = first.id ? "&id=" + encodeURIComponent(first.id) : "";
+  return "</api/img?u=" + encodeURIComponent(first.image) + "&w=600" + hq + id + ">; rel=preload; as=image; fetchpriority=high";
+}
+
 function imageCacheHeaders(type, maxAge, immutable) {
   return {
     "Content-Type": type,
@@ -1253,6 +1279,10 @@ const server = http.createServer(async (req, res) => {
       "Last-Modified": new Date(entry.mtimeMs).toUTCString(),
       "X-Content-Type-Options": "nosniff"
     };
+    if (relPath === "index.html" && cache.data && cache.data.items) {
+      const link = firstStoryImageLink(cache.data.items);
+      if (link) staticHeaders["Link"] = link;
+    }
     const inm = req.headers["if-none-match"];
     const ims = Date.parse(req.headers["if-modified-since"] || "");
     const fresh = inm
@@ -1276,4 +1306,7 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`Daily gaming newsfeed running at http://localhost:${PORT}`);
+  // Load the feed and warm the first pictures at once, so the first visitor
+  // after a server start does not wait for all 18 feeds.
+  refresh().catch(() => {});
 });

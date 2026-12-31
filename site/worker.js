@@ -973,6 +973,32 @@ function upgradeSmallImageUrl(u) {
   } catch { return u; }
 }
 
+// True when a feed link is a small thumbnail, so the card asks for &hq=1.
+// Same rule as public/app.js, so the preload URL matches the img src.
+function isSmallImageUrl(src) {
+  try {
+    const url = new URL(src);
+    const m = url.pathname.match(/^(.*)-(\d{2,4})x(\d{2,4})(\.(?:jpe?g|png|webp|gif))$/i);
+    if (m && Number(m[2]) > 0 && Number(m[2]) < 500) return true;
+    for (const k of ["w", "width"]) {
+      const v = parseInt(url.searchParams.get(k) || "", 10);
+      if (Number.isFinite(v) && v > 0 && v < 500) return true;
+    }
+  } catch { /* not a full link */ }
+  return false;
+}
+
+// First story picture, in the same URL shape as public/app.js thumbUrl().
+// The HTML response sends it as a preload, so the first visit starts the
+// main picture before /app.js and /api/news finish. Same as server.js.
+function firstStoryImageLink(items) {
+  const first = (items || []).find((it) => it && it.image && /^https?:\/\//i.test(it.image));
+  if (!first) return "";
+  const hq = isSmallImageUrl(first.image) ? "&hq=1" : "";
+  const id = first.id ? "&id=" + encodeURIComponent(first.id) : "";
+  return "</api/img?u=" + encodeURIComponent(first.image) + "&w=600" + hq + id + ">; rel=preload; as=image; fetchpriority=high";
+}
+
 // Warm the edge cache with the first pictures of the feed, 600 px WebP only
 // (the size the page asks for). A small pool of 4 keeps the load light.
 async function warmTopImages(items) {
@@ -1358,6 +1384,30 @@ async function runHealthCheck(env) {
   return result;
 }
 
+// Use only the warm feed for the page preload, never a slow refresh.
+// On a fresh Worker instance, an edge feed copy also fills allowedImages,
+// so the preloaded /api/img request is accepted.
+async function pageImagePreloadLink(request, res) {
+  if (request.method !== "GET" && request.method !== "HEAD") return "";
+  if (res.status !== 200) return "";
+  const type = (res.headers.get("content-type") || "").toLowerCase();
+  if (type && !type.includes("text/html")) return "";
+  let data = memCache.data;
+  if (!data && typeof caches !== "undefined" && caches.default) {
+    try {
+      const hit = await caches.default.match(FEED_CACHE_KEY);
+      if (hit) {
+        const edge = await hit.json();
+        const gen = edge && Date.parse(edge.generatedAt || 0);
+        if (edge && Array.isArray(edge.items) && edge.items.length && Number.isFinite(gen) && Date.now() - gen < 60 * 60 * 1000) {
+          data = useFeed(edge);
+        }
+      }
+    } catch { /* cache is optional */ }
+  }
+  return data ? firstStoryImageLink(data.items) : "";
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -1367,7 +1417,16 @@ export default {
       }
       return handleApi(request, url, ctx);
     }
-    return env.ASSETS.fetch(request);
+    const res = await env.ASSETS.fetch(request);
+    if (url.pathname === "/" || url.pathname === "/index.html") {
+      const link = await pageImagePreloadLink(request, res);
+      if (link) {
+        const headers = new Headers(res.headers);
+        headers.set("Link", link);
+        return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+      }
+    }
+    return res;
   },
   async scheduled(event, env) {
     const result = await runHealthCheck(env);
