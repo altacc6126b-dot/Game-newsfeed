@@ -359,10 +359,14 @@ function extractArticle(html) {
   while ((bm = bodyRe.exec(html))) containers.push(bm[2]);
 
   let wholeParas = null;
-  for (const c of containers) {
-    const ps = paragraphsFromHtml(c);
-    const len = ps.reduce((n, p) => n + p.length, 0);
-    if (len > bestLen) { bestLen = len; container = ps; }
+  // Only parse the article containers when JSON-LD did not already give a
+  // full story. This saves work on pages that carry articleBody.
+  if (jsonLdBody.length < 500) {
+    for (const c of containers) {
+      const ps = paragraphsFromHtml(c);
+      const len = ps.reduce((n, p) => n + p.length, 0);
+      if (len > bestLen) { bestLen = len; container = ps; }
+    }
   }
 
   let paragraphs = [];
