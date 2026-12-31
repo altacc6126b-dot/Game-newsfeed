@@ -831,7 +831,7 @@ function buildFeed(allItems) {
 
 let lastSources = [];
 
-async function refresh() {
+async function refresh(ctx) {
   // Each request does its own refresh. Do not share an in-flight Promise
   // between requests (see the note above completeArticle).
   const results = await Promise.allSettled(FEEDS.map(fetchFeed));
@@ -877,7 +877,80 @@ async function refresh() {
       );
     } catch { /* cache is optional */ }
   }
+  // Put the top story pictures in the edge cache now, so the first visitor
+  // in each area gets them at once instead of waiting for a resize helper.
+  if (ctx && ctx.waitUntil) {
+    try { ctx.waitUntil(warmTopImages(data.items).catch(() => {})); } catch { /* optional */ }
+  }
   return data;
+}
+
+// Fetch a resized WebP from wsrv.nl or wp.com Photon, whichever answers first.
+// Returns { type, buf } or null. Shared by /api/img and the warm-up task.
+async function resizedImage(u, target, w) {
+  const isImageType = (t) => /^image\/(webp|jpeg|jpg|png|avif|gif)$/.test(t);
+  const tryResize = async (src, timeoutMs, ctl) => {
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    try {
+      const r = await fetch(src, {
+        headers: { "User-Agent": BROWSER_UA, Accept: "image/webp,image/*,*/*;q=0.8" },
+        signal: ctl.signal
+      });
+      const type = (r.headers.get("content-type") || "").split(";")[0].trim();
+      if (!r.ok || !isImageType(type)) throw new Error("not an image");
+      const buf = await r.arrayBuffer();
+      if (buf.byteLength === 0 || buf.byteLength > 4 * 1024 * 1024) throw new Error("bad size");
+      return { type, buf };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const ctl1 = new AbortController();
+  const ctl2 = new AbortController();
+  const wsrvUrl = "https://wsrv.nl/?url=" + encodeURIComponent(u) + "&w=" + w + "&output=webp&q=60&we";
+  const photonUrl = "https://i0.wp.com/" + target.host + target.pathname + "?w=" + w + "&quality=60&strip=all";
+  const race = [tryResize(wsrvUrl, 5000, ctl1), tryResize(photonUrl, 4500, ctl2)];
+  race.forEach((p) => { p.catch(() => {}); });
+  let got = null;
+  try {
+    got = await Promise.any(race);
+  } catch { got = null; }
+  try { ctl1.abort(); ctl2.abort(); } catch { /* ignore */ }
+  return got;
+}
+
+// Warm the edge cache with the first pictures of the feed, 600 px WebP only
+// (the size the page asks for). A small pool of 4 keeps the load light.
+async function warmTopImages(items) {
+  if (typeof caches === "undefined" || !caches.default) return;
+  const WARM_W = 600;
+  const WARM_MAX = 8;
+  const seen = new Set();
+  const jobs = [];
+  for (const it of items || []) {
+    if (jobs.length >= WARM_MAX) break;
+    if (!it || !it.image || seen.has(it.image)) continue;
+    seen.add(it.image);
+    let target = null;
+    try { target = new URL(it.image); } catch { continue; }
+    if (!target || !/^https?:$/.test(target.protocol)) continue;
+    jobs.push({ u: it.image, target });
+  }
+  let next = 0;
+  const runOne = async (job) => {
+    const cacheKey = job.u + "#" + WARM_W;
+    try {
+      if (await readImageEdge(cacheKey)) return;
+      const got = await resizedImage(job.u, job.target, WARM_W);
+      if (!got) return;
+      putImageCache(cacheKey, got.type, got.buf);
+      await writeImageEdge(null, cacheKey, got.type, got.buf, 604800);
+    } catch { /* warming is optional */ }
+  };
+  const workers = Array.from({ length: Math.min(4, jobs.length) }, async () => {
+    while (next < jobs.length) await runOne(jobs[next++]);
+  });
+  await Promise.all(workers);
 }
 
 const FEED_CACHE_KEY = "https://daily-game-feed.internal/news";
@@ -930,7 +1003,7 @@ function startBackgroundRefresh(ctx) {
   if (!ctx || !ctx.waitUntil || refreshing) return;
   refreshing = true;
   try {
-    ctx.waitUntil(refresh().catch(() => {}).finally(() => { refreshing = false; }));
+    ctx.waitUntil(refresh(ctx).catch(() => {}).finally(() => { refreshing = false; }));
   } catch { refreshing = false; }
 }
 
@@ -968,7 +1041,7 @@ async function getNews(force, ctx) {
     } catch { /* cache is optional */ }
   }
   try {
-    return await refresh();
+    return await refresh(ctx);
   } catch (err) {
     if (memCache.data) return memCache.data;
     throw err;
@@ -1099,42 +1172,11 @@ async function handleApi(request, url, ctx) {
       return new Response("Not found", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
     }
 
-    const isImageType = (t) => /^image\/(webp|jpeg|jpg|png|avif|gif)$/.test(t);
-    const resizedHeader = { "Content-Type": "", "Cache-Control": "public, max-age=" + RESIZED_MAX_AGE + ", immutable" };
-
     // 2. A smaller WebP copy for phones: much less data, fast on slow phones.
     // Try wsrv.nl first, then wp.com Photon as a second resize helper, so one
     // outside service cannot slow the feed. If both fail, send the full image.
     if (w) {
-      const tryResize = async (src, timeoutMs, ctl) => {
-        const timer = setTimeout(() => ctl.abort(), timeoutMs);
-        try {
-          const r = await fetch(src, {
-            headers: { "User-Agent": BROWSER_UA, Accept: "image/webp,image/*,*/*;q=0.8" },
-            signal: ctl.signal
-          });
-          const type = (r.headers.get("content-type") || "").split(";")[0].trim();
-          if (!r.ok || !isImageType(type)) throw new Error("not an image");
-          const buf = await r.arrayBuffer();
-          if (buf.byteLength === 0 || buf.byteLength > 4 * 1024 * 1024) throw new Error("bad size");
-          return { type, buf };
-        } finally {
-          clearTimeout(timer);
-        }
-      };
-      // Start both resize helpers at the same time and keep the first good
-      // answer. One helper can be slow for a while; this keeps the wait short.
-      const ctl1 = new AbortController();
-      const ctl2 = new AbortController();
-      const wsrvUrl = "https://wsrv.nl/?url=" + encodeURIComponent(u) + "&w=" + w + "&output=webp&q=60&we";
-      const photonUrl = "https://i0.wp.com/" + target.host + target.pathname + "?w=" + w + "&quality=60&strip=all";
-      const race = [tryResize(wsrvUrl, 5000, ctl1), tryResize(photonUrl, 4500, ctl2)];
-      race.forEach((p) => { p.catch(() => {}); });
-      let got = null;
-      try {
-        got = await Promise.any(race);
-      } catch { got = null; }
-      try { ctl1.abort(); ctl2.abort(); } catch { /* ignore */ }
+      const got = await resizedImage(u, target, w);
       if (got) {
         putImageCache(cacheKey, got.type, got.buf);
         writeImageEdge(ctx, cacheKey, got.type, got.buf, RESIZED_MAX_AGE);

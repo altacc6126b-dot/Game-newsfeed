@@ -871,6 +871,7 @@
       img.className = "hero";
       img.alt = "";
       img.decoding = "async";
+      img.fetchPriority = "high";
       img.referrerPolicy = "no-referrer";
       img.src = thumbUrl(item.image, item);
       attachImageFallback(img, item.image);
@@ -1186,10 +1187,15 @@
   // Load and decode the next and previous story images in advance, so a swipe feels instant.
   // Each image is decoded only once.
   const preloaded = new Set();
+  const preloadRefs = new Set();
   function preloadNear(items, index) {
     // Next three cards and the one before, so a fast swipe lands on a ready
     // picture. The first resize of an image can take about a second.
-    [index + 1, index + 2, index + 3, index - 1].forEach((i) => {
+    const conn = navigator.connection;
+    const slowNet = !!(conn && (conn.saveData || /(^|-)2g$/.test(conn.effectiveType || "")));
+    // On a slow network, only the next picture is fetched in advance.
+    const ahead = slowNet ? [index + 1] : [index + 1, index + 2, index + 3];
+    ahead.concat([index - 1]).forEach((i) => {
       const it = items[i];
       if (!it || !it.image || preloaded.has(it.image)) return;
       if (preloaded.size > 200) preloaded.clear();
@@ -1197,8 +1203,15 @@
       const img = new Image();
       img.decoding = "async";
       img.referrerPolicy = "no-referrer";
+      // The next picture matters most. The ones after it wait their turn.
+      img.fetchPriority = i === index + 1 ? "high" : "low";
       img.src = thumbUrl(it.image, it);
       if (img.decode) img.decode().catch(() => {});
+      // Keep a reference until the load ends, so the browser does not drop it.
+      preloadRefs.add(img);
+      const drop = () => preloadRefs.delete(img);
+      img.onload = drop;
+      img.onerror = drop;
     });
   }
 
