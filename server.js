@@ -754,8 +754,17 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === "/api/news") {
       const force = url.searchParams.get("refresh") === "1";
       const data = await getNews(force);
+      // Keep the feed light: article text loads from /api/article. This keeps
+      // /api/news around 70-80 KB and matches the Worker behaviour.
+      const light = {
+        generatedAt: data.generatedAt,
+        hiddenSwitch2: data.hiddenSwitch2,
+        hiddenSports: data.hiddenSports,
+        sources: data.sources,
+        items: data.items.map((it) => Object.assign({}, it, { content: "" }))
+      };
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(JSON.stringify(data));
+      res.end(JSON.stringify(light));
       return;
     }
 

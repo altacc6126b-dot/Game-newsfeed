@@ -1925,7 +1925,17 @@
     const startedAt = Date.now();
     try {
       if (!hadData) {
-        feedEl.innerHTML = '<div class="deck-state"><div class="spinner" aria-hidden="true"></div><p>Gathering the latest news...</p></div>';
+        feedEl.textContent = "";
+        const box = document.createElement("div");
+        box.className = "deck-state";
+        const sp = document.createElement("div");
+        sp.className = "spinner";
+        sp.setAttribute("aria-hidden", "true");
+        const p = document.createElement("p");
+        p.textContent = "Gathering the latest news...";
+        box.appendChild(sp);
+        box.appendChild(p);
+        feedEl.appendChild(box);
       }
       const ctl = new AbortController();
       const timer = setTimeout(() => ctl.abort(), 25000);
