@@ -25,7 +25,7 @@ ok("ai news 200", cold.status === 200, "ms=" + ms(t0) + " bytes=" + cold.bytes +
 const ai = cold.json || {};
 const items = ai.items || [];
 const failed = (ai.sources || []).filter((s) => !s.ok);
-ok("ai sources all ok", (ai.sources || []).length === 22 && failed.length === 0, "n=" + (ai.sources || []).length + " failed=" + failed.map((s) => s.name).join(","));
+ok("ai sources all ok", (ai.sources || []).length === 26 && failed.length === 0, "n=" + (ai.sources || []).length + " failed=" + failed.map((s) => s.name).join(",") );
 ok("ai items enough", items.length >= 30, "items=" + items.length);
 ok("ai feed light", cold.bytes < 120 * 1024, cold.bytes + "B");
 ok("ai hidden non-AI counted", Number.isFinite(ai.hiddenNotAi) && ai.hiddenNotAi > 0, "hiddenNotAi=" + ai.hiddenNotAi);
