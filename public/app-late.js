@@ -249,6 +249,7 @@
   }
 
   function renderComingList() {
+    if (B.state.activeTab !== "coming") return;
     const wrap = document.createElement("div");
     wrap.className = "coming-wrap";
     const inner = document.createElement("div");
@@ -312,9 +313,12 @@
   }
 
   function prefetchNext(items, index) {
+    // A newer render replaces any prefetch that was waiting to start.
+    if (prefetchTimer) { clearTimeout(prefetchTimer); prefetchTimer = null; }
     const fs = B.state;
     const feedId = fs.id;
     if (!items || fs.activeTab === "coming") return;
+    if (items !== B.currentItems() || fs.index !== index) return;
     if (document.visibilityState === "hidden" || navigator.onLine === false) return;
     const conn = navigator.connection;
     if (conn && (conn.saveData || /(^|-)2g$/.test(conn.effectiveType || ""))) return;
@@ -329,7 +333,7 @@
     if (!targets.length) return;
     prefetchTimer = setTimeout(() => {
       prefetchTimer = null;
-      if (B.activeFeedId !== feedId) return;
+      if (B.activeFeedId !== feedId || B.state !== fs || B.currentItems() !== items || fs.index !== index) return;
       targets.forEach((it) => {
         if (fs.loadingArticles.has(it.id) || fs.prefetching.has(it.id) || B.hasFullText(it)) return;
         fs.prefetching.add(it.id);
@@ -363,6 +367,10 @@
   }
 
   function expandStory(story, item) {
+    // A tap queued while app-late.js was loading must not open an article on
+    // a card that has since been replaced or while another sheet is open.
+    const cur = B.currentItem();
+    if (!story || !story.isConnected || !cur || cur.id !== story.dataset.id || B.state.expanded) return;
     B.state.expanded = true;
     if (!B.state.read.has(item.id)) {
       B.state.read.add(item.id);

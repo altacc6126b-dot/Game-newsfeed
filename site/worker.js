@@ -223,7 +223,7 @@ const resizeRetryAt = new Map(); // cache key -> retry time after a resize helpe
 // Small error counts sent by the page (for example article timeouts). Plain
 // numbers only, never Promises. Shown in /api/health.
 const clientErrors = Object.create(null);
-const CLIENT_ERROR_KEYS = new Set(["article_timeout", "article_fail", "article_short", "image_fail", "feed_fail", "storage_fail", "sw_fail"]);
+const CLIENT_ERROR_KEYS = new Set(["article_timeout", "article_fail", "article_short", "image_fail", "feed_fail", "storage_fail", "sw_fail", "late_fail"]);
 function noteClientError(k) {
   if (!CLIENT_ERROR_KEYS.has(k)) return;
   clientErrors[k] = Math.min(1000000, (clientErrors[k] || 0) + 1);
@@ -1184,9 +1184,7 @@ async function refresh(feedId, ctx, warm = true) {
   }
   // Put the top story pictures in the edge cache now, so the first visitor
   // in each area gets them at once instead of waiting for a resize helper.
-  if (warm && ctx && ctx.waitUntil) {
-    try { ctx.waitUntil(warmTopImages(data.items).catch(() => {})); } catch { /* optional */ }
-  }
+  if (warm) warmImagesOnce(data, ctx);
   return data;
 }
 
@@ -1388,6 +1386,17 @@ async function warmTopImages(items) {
   await Promise.all(workers);
 }
 
+// Warm each feed's top pictures once per data object, using the request's
+// waitUntil. /api/news calls this for a feed served from an older cache or a
+// health lookup, so the first image is warm before the first visitor needs it.
+const warmedFeedData = new WeakSet();
+function warmImagesOnce(data, ctx) {
+  if (!data || warmedFeedData.has(data)) return;
+  if (!ctx || !ctx.waitUntil) return;
+  warmedFeedData.add(data);
+  try { ctx.waitUntil(warmTopImages(data.items).catch(() => {})); } catch { /* optional */ }
+}
+
 const FEED_CACHE_KEY = "https://daily-game-feed.internal/news";
 function feedCacheKey(feedId) { return FEED_CACHE_KEY + ":" + feedId; }
 
@@ -1434,6 +1443,7 @@ function lightFeedJson(feedId, data) {
     hiddenSwitch2: data.hiddenSwitch2 || 0,
     hiddenSports: data.hiddenSports || 0,
     hiddenNotAi: data.hiddenNotAi || 0,
+    partial: !!data.partial,
     sources: data.sources,
     items: data.items.map((it) => Object.assign({}, it, { content: "" }))
   };
@@ -1452,12 +1462,34 @@ function startBackgroundRefresh(feedId, ctx, warm = true) {
 }
 
 function useFeed(feedId, data) {
-  const age = Math.max(0, Date.now() - Date.parse(data.generatedAt || 0));
-  // A partial feed from the edge cache is retried after 2 minutes too.
-  const time = data.partial ? Date.now() - CACHE_TTL_MS + 2 * 60 * 1000 : Date.now() - age;
+  const gen = Date.parse(data.generatedAt || 0);
+  const age = Math.max(0, Date.now() - gen);
+  // A partial feed is fresh only until 2 minutes after it was generated, even
+  // if this instance read the edge copy late.
+  const time = data.partial
+    ? (Number.isFinite(gen) ? gen + 2 * 60 * 1000 - CACHE_TTL_MS : Date.now() - CACHE_TTL_MS + 2 * 60 * 1000)
+    : Date.now() - age;
   feedsState[feedId].memCache = { time, data };
   rebuildAllowedImages();
   return data;
+}
+
+// Read a still-fresh feed edge copy without ever starting a feed refresh.
+// Used by /api/img on a cold isolate: it may fill the image allow-list from an
+// existing feed, but an arbitrary image request must not fetch 18-40 feeds.
+async function useFreshEdgeFeed(feedId) {
+  if (typeof caches === "undefined" || !caches.default) return null;
+  try {
+    const hit = await caches.default.match(feedCacheKey(feedId));
+    if (!hit) return null;
+    const data = await hit.json();
+    const gen = data && Date.parse(data.generatedAt || 0);
+    const maxAge = data && data.partial ? 2 * 60 * 1000 : 60 * 60 * 1000;
+    if (data && Array.isArray(data.items) && data.items.length && Number.isFinite(gen) && Date.now() - gen < maxAge) {
+      return useFeed(feedId, data);
+    }
+  } catch { /* cache is optional */ }
+  return null;
 }
 
 async function getNews(feedId, force, ctx, warm = true) {
@@ -1511,6 +1543,9 @@ async function handleApi(request, url, ctx) {
     try {
       const feedId = feedIdOf(url.searchParams.get("feed"));
       const data = await getNews(feedId, url.searchParams.get("refresh") === "1", ctx);
+      // If a background refresh is already running it will warm the new data;
+      // otherwise make sure this feed's first pictures are warm too.
+      if (!feedsState[feedId].refreshing) warmImagesOnce(data, ctx);
       return new Response(lightFeedJson(feedId, data), {
         headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }
       });
@@ -1649,12 +1684,13 @@ async function handleApi(request, url, ctx) {
       return new Response(edgeHit.buf, { headers: { "Content-Type": edgeHit.type, "Cache-Control": edgeHit.cc } });
     }
 
-    // A fresh worker may not have the feeds in memory yet. Load them first so
-    // the image allow-list is filled.
+    // A fresh worker may not have the feeds in memory yet. Fill the allow-list
+    // from an already-warm feed (memory or edge cache) only; never start a
+    // full feed refresh just for an arbitrary image request.
     if (!(await isAllowedImage(u))) {
       for (const fid of FEED_IDS) {
         if (feedsState[fid].memCache.data) continue;
-        try { await getNews(fid, false, ctx, false); } catch { /* keep the 404 below */ }
+        try { await useFreshEdgeFeed(fid); } catch { /* keep the 404 below */ }
         if (await isAllowedImage(u)) break;
       }
     }
@@ -1829,16 +1865,18 @@ async function pageImagePreloadLink(request, res) {
 // asset fetch did not give a normal HTML page, so the caller can serve it as is.
 async function serveIndexWithInlineCss(request, env) {
   if (request.method !== "GET" && request.method !== "HEAD") return null;
+  // Fetch the page and CSS together; the CSS fetch starts before the page
+  // response finishes, saving one asset round-trip on every page request.
+  const cssPromise = env.ASSETS.fetch(new Request(new URL("/style.css", request.url).toString(), { method: "GET" })).catch(() => null);
+  const cssTextPromise = cssPromise.then((r) => (r && r.ok ? r.text() : "")).catch(() => "");
   const pageRes = await env.ASSETS.fetch(new Request(request.url, { method: "GET" }));
   if (pageRes.status !== 200) return null;
   const type = (pageRes.headers.get("content-type") || "").toLowerCase();
   if (type && !type.includes("text/html")) return null;
   let html, css = "";
-  try { html = await pageRes.text(); } catch { return null; }
   try {
-    const cssRes = await env.ASSETS.fetch(new Request(new URL("/style.css", request.url).toString(), { method: "GET" }));
-    if (cssRes && cssRes.ok) css = await cssRes.text();
-  } catch { /* the page still works from the stylesheet link */ }
+    [html, css] = await Promise.all([pageRes.text(), cssTextPromise]);
+  } catch { return null; }
   if (!css) return null;
   const body = inlineCssIntoIndexHtml(html, css);
   const etag = '"' + shortHash(body) + '"';
@@ -1885,6 +1923,17 @@ export default {
     return env.ASSETS.fetch(request);
   },
   async scheduled(event, env, ctx) {
+    // A frequent warm cron keeps the feed edge copy and its preload data fresh
+    // without touching the daily alerting check. Alternate Gaming and AI by the
+    // schedule minute so each invocation fetches only one feed's sources.
+    if (event && event.cron === "*/15 * * * *") {
+      const ms = Number(event && event.scheduledTime);
+      const minute = new Date(Number.isFinite(ms) ? ms : Date.now()).getUTCMinutes();
+      const feedId = minute < 30 ? "game" : "ai";
+      await refresh(feedId, ctx, false);
+      console.log("feed warm", feedId);
+      return;
+    }
     const result = await runHealthCheck(env, ctx);
     console.log("health check", JSON.stringify(result));
     if (result.problems.length) {

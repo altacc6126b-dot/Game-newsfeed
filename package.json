@@ -5,7 +5,8 @@
   "description": "A daily gaming newsfeed for anime style games, JRPGs, Pokemon, trending games, releases and deals.",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node qa/sw-test.mjs && node qa/page-test.mjs"
   },
   "engines": {
     "node": ">=18"

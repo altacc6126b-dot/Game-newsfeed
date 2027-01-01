@@ -104,7 +104,8 @@
       articleStore: {},
       lastHidden: null,
       loadedAt: 0,
-      tabEls: []
+      tabEls: [],
+      storeLoaded: false
     };
   }
 
@@ -157,6 +158,8 @@
   /* ===== Saved state (read, hidden, saved, muted sources) ===== */
 
   function loadStore(fs) {
+    if (fs.storeLoaded) return;
+    fs.storeLoaded = true;
     const k = (name) => storageKey(fs.id, name);
     try {
       const r = JSON.parse(localStorage.getItem(k("read")) || "[]");
@@ -186,10 +189,6 @@
       const f = Number(localStorage.getItem(FONT_KEY) || 1);
       if (Number.isFinite(f) && f >= 0.8 && f <= 1.5) fontScale = f;
     } catch (e) { /* default text size */ }
-  }
-
-  function loadAllStores() {
-    FEED_ORDER.forEach((id) => loadStore(FEEDS[id]));
   }
 
   function saveStore(fs) {
@@ -833,6 +832,7 @@
   function showFeed(feedId) {
     activeFeedId = feedId;
     state = FEEDS[feedId];
+    if (!state.storeLoaded) loadStore(state);
     document.title = state.def.title;
     if (brandTitleEl) brandTitleEl.textContent = state.def.title;
     syncSearchUi();
@@ -865,6 +865,7 @@
   // refreshes quietly in the background.
   function ensureFeed(feedId) {
     const fs = FEEDS[feedId];
+    if (!fs.storeLoaded) loadStore(fs);
     if (fs.loading) {
       // A quiet prefetch is already fetching this feed. If the user just
       // switched here, show the normal loading deck; the request is shared.
@@ -875,12 +876,15 @@
       // Show the feed saved on this phone at once, then get fresh stories quietly.
       if (restoreFeedCache(fs)) {
         if (activeFeedId === feedId) {
+          deferPreload = true;
           updateHeader();
           tabsEl.textContent = "";
           fs.tabEls.length = 0;
           renderTabs();
           renderDeck();
           syncHudHeight();
+        } else {
+          preloadInactiveFirstImageWhenIdle(fs);
         }
         loadFor(feedId, false, 0, true);
         return;
@@ -901,12 +905,14 @@
     if (aiWarmScheduled || activeFeedId !== "game" || !FEEDS.game.data || FEEDS.ai.data) return;
     aiWarmScheduled = true;
     afterFirstPaint(() => {
-      if (activeFeedId !== "game" || !FEEDS.game.data || FEEDS.ai.data) return;
+      if (activeFeedId !== "game" || !FEEDS.game.data || FEEDS.ai.data) { aiWarmScheduled = false; return; }
       const run = () => {
-        if (activeFeedId !== "game" || FEEDS.ai.data || FEEDS.ai.loading || feedSwitching) return;
-        if (document.visibilityState === "hidden" || navigator.onLine === false) return;
+        if (activeFeedId !== "game" || FEEDS.ai.data) { aiWarmScheduled = false; return; }
+        if (FEEDS.ai.loading) return;
+        if (document.visibilityState === "hidden" || navigator.onLine === false) { aiWarmScheduled = false; return; }
         const conn = navigator.connection;
         if (conn && (conn.saveData || /(^|-)2g$/.test(conn.effectiveType || ""))) return;
+        if (feedSwitching) { aiWarmScheduled = false; return; }
         ensureFeed("ai");
       };
       if (typeof requestIdleCallback === "function") requestIdleCallback(run, { timeout: 2000 });
@@ -930,6 +936,9 @@
     fs.animating = true;
     feedSwitching = true;
     suppressClickUntil = Date.now() + 420;
+    // Start the target feed while the old card slides out, instead of after
+    // the animation. This is most useful for the first Gaming -> AI switch.
+    ensureFeed(targetId);
     const oldEl = feedEl.firstElementChild;
     let done = false;
     const finish = () => {
@@ -993,6 +1002,7 @@
     const img = document.createElement("img");
     img.className = "photo";
     img.alt = "";
+    img.dataset.img = item.image || "";
     img.decoding = "async";
     img.referrerPolicy = "no-referrer";
     img.fetchPriority = "high";
@@ -1012,7 +1022,11 @@
     const storyEl = feedEl.querySelector(".story");
     if (!storyEl || storyEl.dataset.id !== item.id) return;
     const media = storyEl.querySelector(".story-media");
-    if (!media || media.querySelector(".photo")) return;
+    if (!media) return;
+    const existing = media.querySelector(".photo");
+    // A failed picture is hidden and can be replaced when the article finds
+    // one. A visible picture for the same image URL stays as it is.
+    if (existing && existing.style.display !== "none" && existing.dataset.img === item.image) return;
     const chip = buildMediaState("loading");
     media.replaceChildren(buildPhoto(item, chip), chip);
     const bg = storyEl.querySelector(".bg-empty");
@@ -1212,6 +1226,7 @@
   function renderDeck() {
     stopPrefetch();
     if (!state.data) {
+      showFeedLoading(state);
       updateProgress();
       return;
     }
@@ -1298,6 +1313,42 @@
     });
   }
 
+  // Warm the first picture of a feed that is not on screen (normally AI while
+  // the Gaming card is being read). It runs at idle and with low priority, so
+  // it never holds up the visible card or the first image.
+  function preloadInactiveFirstImage(fs) {
+    if (!fs || !fs.data || activeFeedId === fs.id) return;
+    if (document.visibilityState === "hidden" || navigator.onLine === false) return;
+    const conn = navigator.connection;
+    if (conn && (conn.saveData || /(^|-)2g$/.test(conn.effectiveType || ""))) return;
+    const list = itemsForTab(fs.activeTab, fs);
+    const it = list[fs.index] || list[0];
+    if (!it || !it.image || preloaded.has(it.image)) return;
+    preloaded.add(it.image);
+    const img = new Image();
+    img.decoding = "async";
+    img.referrerPolicy = "no-referrer";
+    img.fetchPriority = "low";
+    preloadRefs.add(img);
+    const drop = () => preloadRefs.delete(img);
+    img.onload = drop;
+    img.onerror = () => { preloaded.delete(it.image); drop(); };
+    img.src = thumbUrl(it.image, it);
+    if (img.decode) img.decode().catch(() => {});
+  }
+
+  function preloadInactiveFirstImageWhenIdle(fs) {
+    if (!fs || !fs.data || activeFeedId === fs.id) return;
+    afterFirstPaint(() => {
+      if (!fs.data || activeFeedId === fs.id) return;
+      if (typeof requestIdleCallback === "function") {
+        requestIdleCallback(() => { if (fs.data && activeFeedId !== fs.id) preloadInactiveFirstImage(fs); }, { timeout: 1500 });
+      } else {
+        setTimeout(() => { if (fs.data && activeFeedId !== fs.id) preloadInactiveFirstImage(fs); }, 400);
+      }
+    });
+  }
+
   // Get the full text of the next 1-2 news stories in the background while
   // you read, so a tap shows the whole article at once. Skipped on Save-Data,
   // 2G, or when the phone is offline.
@@ -1311,6 +1362,7 @@
   /* ===== Moving between stories ===== */
 
   function moveStory(dir) {
+    if (state.expanded) return false;
     state.animating = false;
     const items = currentItems();
     const next = state.index + dir;
@@ -1359,20 +1411,20 @@
     enterClass = "enter-next";
     renderTabs();
     renderDeck();
-    state.lastHidden = { feedId: state.id, item, dataItems, dataIdx, wasSaved, wasRead };
+    state.lastHidden = { feedId: state.id, item, dataItems, dataIdx, wasSaved, wasRead, at: Date.now() };
     toastUndo("Story hidden.", "Undo", undoHide);
   }
 
   // Put the last hidden story back where it was.
   function undoHide() {
-    // The Undo button can still be visible after a feed switch, so act on the
-    // feed that hid the story.
+    // The Undo button can still be visible after feed switches, so restore
+    // whichever feed hid a story most recently, not just the current feed.
     let fs = state;
     let h = fs.lastHidden;
-    if (!h) {
-      for (const id of FEED_ORDER) {
-        if (FEEDS[id].lastHidden) { fs = FEEDS[id]; h = fs.lastHidden; break; }
-      }
+    for (const id of FEED_ORDER) {
+      const cand = FEEDS[id];
+      const ch = cand.lastHidden;
+      if (ch && (!h || (ch.at || 0) > (h.at || 0))) { fs = cand; h = ch; }
     }
     fs.lastHidden = null;
     if (!h || !FEEDS[h.feedId]) return;
@@ -1485,6 +1537,9 @@
         const at = FEED_ORDER.indexOf(state.id);
         targetId = FEED_ORDER[at + dir] || "";
         inRange = !!targetId;
+        // A sideways drag is a clear intent to switch. Start loading the target
+        // feed now, during the gesture, so the switch does not wait for data.
+        if (inRange) ensureFeed(targetId);
       } else {
         dir = dy < 0 ? 1 : -1; // up = next, down = previous
         const items = currentItems();
@@ -1742,9 +1797,9 @@
       const data = await res.json();
       if (!data || !Array.isArray(data.items)) throw new Error("Unexpected data from server");
       // An empty list (for example every source is down on a fresh server)
-      // must not wipe the stories the page already shows. Treat it as a
-      // failed refresh: keep the old stories, show a toast on a manual press.
-      if (data.items.length === 0 && hadData && itemsForTab(fs.activeTab, fs).length > 0) {
+      // must not wipe the stories the page already shows, even when the open
+      // tab or search happens to be empty. Treat it as a failed refresh.
+      if (data.items.length === 0 && hadData && fs.data.items.length > 0) {
         throw new Error("Empty feed");
       }
 
@@ -1765,9 +1820,14 @@
       // Put back article text saved on the phone, then drop saved hidden and
       // read marks for stories that left the feed.
       applyPhoneArticles(data.items, fs);
-      const present = new Set(data.items.map((i) => i.id));
-      for (const id of [...fs.deleted]) if (!present.has(id)) fs.deleted.delete(id);
-      for (const id of [...fs.read]) if (!present.has(id)) fs.read.delete(id);
+      // A partial feed is missing the failed sources' stories, so dropping
+      // their ids here would make hidden stories come back when the source
+      // recovers. Only prune marks from a complete feed.
+      if (!data.partial) {
+        const present = new Set(data.items.map((i) => i.id));
+        for (const id of [...fs.deleted]) if (!present.has(id)) fs.deleted.delete(id);
+        for (const id of [...fs.read]) if (!present.has(id)) fs.read.delete(id);
+      }
       data.items = data.items.filter((it) => !fs.deleted.has(it.id));
       fs.data = data;
       fs.loadedAt = Date.now();
@@ -1775,6 +1835,9 @@
       // The phone cache is not needed for the first paint. Write it after the
       // screen has the first story, so its JSON work is not in the boot path.
       afterFirstPaint(() => { if (fs.data === data) saveFeedCache(data, fs); });
+      // While the user is still reading the other feed, warm the first picture
+      // of this one in the background so a switch paints the photo at once.
+      if (!isActive()) preloadInactiveFirstImageWhenIdle(fs);
 
       // Count stories that were published since the last visit or the last refresh.
       const seenBefore = fs.lastSeen;
@@ -2035,10 +2098,13 @@
   // Auto-refresh only while the page is visible. This saves battery and data.
   setInterval(() => { if (document.visibilityState !== "hidden") load(false); }, 10 * 60 * 1000);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible" || !state.data) return;
+    if (document.visibilityState !== "visible") return;
+    warmAiWhenIdle();
+    if (!state.data) return;
     const age = Date.now() - Date.parse(state.data.generatedAt || 0);
     if (age > 10 * 60 * 1000) load(false);
   });
+  window.addEventListener("online", () => warmAiWhenIdle());
   setInterval(updateHeader, 60 * 1000);
 
   // A reload while an article or the info panel was open leaves its history
@@ -2047,13 +2113,16 @@
     try { history.replaceState(null, ""); } catch (e) { /* history is optional */ }
   }
 
-  loadAllStores();
+  loadStore(FEEDS.game);
+  loadStore(FEEDS.ai);
   applyFontScale();
   updateHeader();
   renderFeedSwitch();
   syncHudHeight();
   if (restoreFeedCache(FEEDS.game)) {
     // Show the last gaming feed at once, then quietly get the newest stories.
+    // Keep the next-image warm-up until after this first card has painted too.
+    deferPreload = true;
     renderTabs();
     renderDeck();
     load(false, 0, true);

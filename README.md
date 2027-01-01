@@ -70,9 +70,11 @@ Every push to `main` deploys the new version by itself.
 
 ## Health check and alerts
 
-The Worker has a daily cron trigger (06:00 UTC, see `wrangler.jsonc`). It reads every feed
-fresh in both newsfeeds. If a source fails or either feed has fewer than 10 stories, the cron run is marked as
-failed in the Cloudflare dashboard (Workers & Pages -> game-newsfeed -> Cron Events).
+The Worker has a 15-minute cron trigger that warms one feed per run (Gaming at :00/:15,
+AI at :30/:45) so the edge feed and first image stay ready, plus a daily cron trigger
+(06:00 UTC, see `wrangler.jsonc`) that reads every feed fresh in both newsfeeds. If a
+source fails or either feed has fewer than 10 stories, the daily run is marked as failed
+in the Cloudflare dashboard (Workers & Pages -> game-newsfeed -> Cron Events).
 
 To also get a message, add a Discord or Slack webhook URL as a Worker secret:
 Cloudflare dashboard -> Workers & Pages -> game-newsfeed -> Settings -> Variables and Secrets

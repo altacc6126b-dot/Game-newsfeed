@@ -226,10 +226,10 @@ async function warmTopImages(items) {
     const big = upgradeSmallImageUrl(it.image);
     if (seen.has(big)) continue;
     seen.add(big);
-    let target = null;
-    try { target = new URL(big); } catch { continue; }
-    if (!target || !/^https?:$/.test(target.protocol)) continue;
-    jobs.push({ u: it.image, target, big, bigTarget: target });
+    let target = null, bigTarget = null;
+    try { target = new URL(it.image); bigTarget = new URL(big); } catch { continue; }
+    if (!target || !bigTarget || !/^https?:$/.test(target.protocol) || !/^https?:$/.test(bigTarget.protocol)) continue;
+    jobs.push({ u: it.image, target, big, bigTarget });
   }
   let next = 0;
   const runOne = async (job) => {
@@ -250,6 +250,16 @@ async function warmTopImages(items) {
     while (next < jobs.length) await runOne(jobs[next++]);
   });
   await Promise.all(workers);
+}
+
+// Warm each feed's top pictures once per data object. /api/news can call this
+// for a feed that was filled by a health lookup (warm=false) or came from an
+// older cache, so a first image does not start cold. Same idea as the Worker.
+const warmedFeedData = new WeakSet();
+function warmImagesOnce(data) {
+  if (!data || warmedFeedData.has(data)) return;
+  warmedFeedData.add(data);
+  warmTopImages(data.items).catch(() => {});
 }
 
 function decodeEntities(s) {
@@ -888,6 +898,7 @@ async function fetchArticleViaTranslateProxy(link, timeoutMs = 8000) {
 function applyArticle(item, details, fromReader) {
   if (!details) return false;
   let changed = false;
+  let lightChanged = false;
   const wasFull = !!item.full;
   if (details.content && details.content.length > (item.content || "").length + 40) {
     item.content = details.content;
@@ -896,6 +907,7 @@ function applyArticle(item, details, fromReader) {
   if (!item.image && details.image) {
     item.image = absoluteUrl(details.image, item.link);
     changed = true;
+    lightChanged = true;
   }
   // Some feeds (for example TLDR AI) send only a title. Use the start of the
   // article text as the card teaser.
@@ -904,6 +916,7 @@ function applyArticle(item, details, fromReader) {
     if (t) {
       item.summary = t.length > 300 ? t.slice(0, 300).replace(/\s+\S*$/, "") + "..." : t;
       changed = true;
+      lightChanged = true;
     }
   }
   if (item.image) allowedImages.add(item.image);
@@ -914,9 +927,10 @@ function applyArticle(item, details, fromReader) {
   if (readerText && details.content && details.content.length >= 150) item.full = true;
   if (details.exact) item.full = true;
   if ((item.content || "").length >= 500) item.full = true;
-  if (!!item.full !== wasFull) changed = true;
-  // The light feed JSON is reused; rebuild it when an image or full flag grows.
-  if (changed) invalidateLightJson();
+  if (!!item.full !== wasFull) { changed = true; lightChanged = true; }
+  // The light feed JSON is stripped of article content, so content-only growth
+  // need not discard the cached JSON and compressed copies.
+  if (lightChanged) invalidateLightJson();
   return changed;
 }
 
@@ -1111,7 +1125,7 @@ function buildFeed(allItems, feedId) {
 }
 
 // Small error counts sent by the page, same key list as site/worker.js.
-const CLIENT_ERROR_KEYS = new Set(["article_timeout", "article_fail", "article_short", "image_fail", "feed_fail", "storage_fail", "sw_fail"]);
+const CLIENT_ERROR_KEYS = new Set(["article_timeout", "article_fail", "article_short", "image_fail", "feed_fail", "storage_fail", "sw_fail", "late_fail"]);
 const clientErrors = Object.create(null);
 function noteClientError(k) {
   if (!CLIENT_ERROR_KEYS.has(k)) return;
@@ -1126,7 +1140,11 @@ function resetFeedCompression(comp, json) {
   comp.gzip = null;
   comp.warmToken = (comp.warmToken || 0) + 1;
   comp.brBusy = false;
-  warmBrotli(comp, Buffer.from(json, "utf8"));
+  comp.gzipToken = (comp.gzipToken || 0) + 1;
+  comp.gzipBusy = false;
+  const buf = Buffer.from(json, "utf8");
+  warmBrotli(comp, buf);
+  warmGzip(comp, buf);
 }
 function prewarmFeedCompression(feedId, data) {
   const comp = feedsState[feedId].compressed;
@@ -1143,6 +1161,7 @@ function lightFeedJson(feedId, data) {
     hiddenSwitch2: data.hiddenSwitch2 || 0,
     hiddenSports: data.hiddenSports || 0,
     hiddenNotAi: data.hiddenNotAi || 0,
+    partial: !!data.partial,
     sources: data.sources,
     items: data.items.map((it) => Object.assign({}, it, { content: "" }))
   };
@@ -1205,8 +1224,10 @@ async function refresh(feedId, warm = true) {
     fs.inflight = null;
     prewarmFeedCompression(feedId, data);
     rebuildAllowedImages();
-    enrichAll(built.items).catch(() => {});
-    if (warm) warmTopImages(built.items).catch(() => {});
+    if (warm) {
+      warmImagesOnce(data);
+      enrichAll(built.items).catch(() => {});
+    }
     return data;
   })();
   try {
@@ -1293,6 +1314,20 @@ function warmBrotli(cache, body) {
   });
 }
 
+// Build the gzip fallback off the request path too. Without this, the first
+// request for a new feed or a freshly warmed static file runs gzipSync on the
+// event loop while it is already waiting for the response.
+function warmGzip(cache, body) {
+  if (!cache || cache.gzip || cache.gzipBusy) return;
+  cache.gzipBusy = true;
+  const token = (cache.gzipToken = (cache.gzipToken || 0) + 1);
+  zlib.gzip(body, { level: 6 }, (err, out) => {
+    if (token !== cache.gzipToken) return;
+    cache.gzipBusy = false;
+    if (!err && out) cache.gzip = out;
+  });
+}
+
 async function loadStatic(filePath) {
   const st = await fs.promises.stat(filePath);
   if (!st.isFile()) throw new Error("Not a file");
@@ -1304,12 +1339,17 @@ async function loadStatic(filePath) {
   const isScript = base === "app.js" || base === "app-late.js";
   if (isScript) buf = Buffer.from(minifyJs(buf.toString("utf8")), "utf8");
   const entry = {
-    mtimeMs, size: st.size, buf, br: null, gzip: null, brBusy: false, warmToken: 0,
+    mtimeMs, size: st.size, buf, br: null, gzip: null, brBusy: false, gzipBusy: false,
+    warmToken: 0, gzipToken: 0,
     quality: isScript ? 11 : 5,
     etag: '"' + buf.length.toString(16) + "-" + mtimeMs.toString(16) + '"'
   };
   staticCache.set(filePath, entry);
-  if (isScript) warmBrotli(entry, buf);
+  const isText = isScript || /\.(css|json|webmanifest)$/i.test(base);
+  if (isText) {
+    warmBrotli(entry, buf);
+    warmGzip(entry, buf);
+  }
   return entry;
 }
 
@@ -1356,12 +1396,14 @@ async function loadIndexWithInlineCss(indexEntry) {
     const buf = Buffer.from(html, "utf8");
     const entry = {
       mtimeMs: Math.max(indexEntry.mtimeMs, cssEntry.mtimeMs),
-      size: buf.length, buf, br: null, gzip: null, brBusy: false, warmToken: 0, quality: 11,
+      size: buf.length, buf, br: null, gzip: null, brBusy: false, gzipBusy: false,
+      warmToken: 0, gzipToken: 0, quality: 11,
       etag: '"' + buf.length.toString(16) + "-" + key.replace(/:/g, "-") + '"'
     };
     inlineIndexCache.key = key;
     inlineIndexCache.entry = entry;
     warmBrotli(entry, buf);
+    warmGzip(entry, buf);
     return entry;
   } catch { return indexEntry; }
 }
@@ -1431,6 +1473,9 @@ const server = http.createServer(async (req, res) => {
       const feedId = feedIdOf(url.searchParams.get("feed"));
       const force = url.searchParams.get("refresh") === "1";
       const data = await getNews(feedId, force);
+      // A feed served from an older cache or a health lookup may not have its
+      // top pictures warming yet. Start that in the background.
+      warmImagesOnce(data);
       // Keep the feed light: article text loads from /api/article. The JSON
       // and its compressed copies are reused until the next feed refresh.
       const json = lightFeedJson(feedId, data);
