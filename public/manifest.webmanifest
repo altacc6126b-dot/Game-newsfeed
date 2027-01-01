@@ -1,7 +1,7 @@
 {
   "name": "Daily Game Feed",
   "short_name": "Game Feed",
-  "description": "Daily gaming news for anime games, JRPGs, Pokemon, trending games, release dates, trailers and deals.",
+  "description": "Daily gaming news for anime games, JRPGs, Pokemon, trending games, release dates, trailers and deals, plus AI news for cheap models, coding agents, apps and deals.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
