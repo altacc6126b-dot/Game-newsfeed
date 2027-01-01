@@ -1217,7 +1217,8 @@
     } else {
       preloadNear(items, state.index);
     }
-    runLate("prefetchNext", [items, state.index]);
+    // Automatic prefetch waits for the idle load; it must not start the file.
+    runLate("prefetchNext", [items, state.index], true);
     if (state.expanded) runLate("loadFullArticle", [item]);
   }
 
@@ -1822,17 +1823,19 @@
     return loadFor(state.id, force, attempt, silent);
   }
 
-  /* ===== Late features: loaded after the first story paints ===== */
+  /* ===== Late features: loaded when idle after the first story paints ===== */
 
   // The article view, info panel, coming list, share/trailer links and the
   // background article prefetch live in /app-late.js. Boot code calls them
   // through runLate(). If the file is not ready yet (a very fast tap), the
-  // call waits in a short queue and runs as soon as the file installs.
+  // call starts the file at once and runs it as soon as it installs.
   const late = {};
   const lateQueue = [];
   let lateLoading = false;
   let lateInstalled = false;
   let lateScheduled = false;
+  let lateIdle = null;
+  let lateIdleTimer = null;
 
   function installLate(fns) {
     lateInstalled = true;
@@ -1842,26 +1845,41 @@
       try { job(); } catch (e) { /* one late feature must not break the deck */ }
     }
   }
-  function loadLate() {
+  function loadLate(urgent) {
     if (lateInstalled || lateLoading) return;
+    if (lateIdle !== null && typeof cancelIdleCallback === "function") {
+      cancelIdleCallback(lateIdle);
+      lateIdle = null;
+    }
+    if (lateIdleTimer !== null) { clearTimeout(lateIdleTimer); lateIdleTimer = null; }
     lateLoading = true;
     const s = document.createElement("script");
     s.src = "/app-late.js";
     s.async = true;
+    if ("fetchPriority" in s) s.fetchPriority = urgent ? "high" : "low";
     s.onload = () => { lateLoading = false; };
     s.onerror = () => { lateLoading = false; report("late_fail"); };
     document.head.appendChild(s);
   }
   function scheduleLate() {
-    if (lateInstalled || lateScheduled) return;
+    if (lateInstalled || lateLoading || lateScheduled) return;
     lateScheduled = true;
-    // Two frames, then a task: the first story has painted before the file loads.
-    requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(loadLate, 0)));
+    // After the first story paints, wait for an idle moment so parsing the
+    // late file does not compete with the first swipe. The timeout loads it
+    // anyway, and a tap starts it at once.
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (lateInstalled || lateLoading) return;
+      if (typeof requestIdleCallback === "function") {
+        lateIdle = requestIdleCallback(() => { lateIdle = null; loadLate(false); }, { timeout: 2000 });
+      } else {
+        lateIdleTimer = setTimeout(() => { lateIdleTimer = null; loadLate(false); }, 900);
+      }
+    }));
   }
-  function runLate(name, args) {
+  function runLate(name, args, lazy) {
     if (late[name]) return late[name].apply(null, args || []);
     lateQueue.push(() => { if (late[name]) late[name].apply(null, args || []); });
-    if (!lateInstalled && !lateScheduled) { lateScheduled = true; loadLate(); }
+    if (!lazy && !lateInstalled && !lateLoading) loadLate(true);
     return undefined;
   }
   function stopPrefetch() {

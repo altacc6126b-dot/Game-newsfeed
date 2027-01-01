@@ -1838,8 +1838,8 @@ async function serveIndexWithInlineCss(request, env) {
   const links = [];
   const link = await pageImagePreloadLink(request, pageRes);
   if (link) links.push(link);
-  links.push("</app.js>; rel=preload; as=script; fetchpriority=high");
-  links.push("</api/news>; rel=preload; as=fetch; crossorigin=anonymous; fetchpriority=high");
+  links.push("</app.js>; rel=preload; as=script");
+  links.push("</api/news>; rel=preload; as=fetch; crossorigin=anonymous");
   headers.set("Link", links.join(", "));
   const inm = request.headers.get("if-none-match") || "";
   if (inm.split(",").some((tag) => { const t = tag.trim(); return t === etag || t === "W/" + etag; })) {

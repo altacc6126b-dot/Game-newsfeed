@@ -1635,8 +1635,8 @@ const server = http.createServer(async (req, res) => {
         const link = firstStoryImageLink(feedsState.game.cache.data.items);
         if (link) links.push(link);
       }
-      links.push("</app.js>; rel=preload; as=script; fetchpriority=high");
-      links.push("</api/news>; rel=preload; as=fetch; crossorigin=anonymous; fetchpriority=high");
+      links.push("</app.js>; rel=preload; as=script");
+      links.push("</api/news>; rel=preload; as=fetch; crossorigin=anonymous");
       staticHeaders["Link"] = links.join(", ");
     }
     const inm = req.headers["if-none-match"];
