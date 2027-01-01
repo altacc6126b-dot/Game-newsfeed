@@ -1178,7 +1178,9 @@ h1 {
     overflow: hidden;
   }
   .story-media {
-    position: static;
+    /* Relative keeps the "No image" chip centred in the media box, not over
+       the title or snippet when the media area is short. */
+    position: relative;
     flex: 1 1 auto;
     min-height: 96px;
     width: 100%;
