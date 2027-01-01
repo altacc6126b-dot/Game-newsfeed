@@ -963,6 +963,19 @@
     return img;
   }
 
+  // Replace the "No image" chip when a picture arrives later from the article.
+  function updateStoryMedia(item) {
+    if (!item || !item.image) return;
+    const storyEl = feedEl.querySelector(".story");
+    if (!storyEl || storyEl.dataset.id !== item.id) return;
+    const media = storyEl.querySelector(".story-media");
+    if (!media || media.querySelector(".photo")) return;
+    const chip = buildMediaState("loading");
+    media.replaceChildren(buildPhoto(item, chip), chip);
+    const bg = storyEl.querySelector(".bg-empty");
+    if (bg) bg.textContent = "";
+  }
+
   function buildBgEmpty(item) {
     const ph = document.createElement("div");
     ph.className = "bg-empty";
@@ -1864,6 +1877,7 @@
     set enterClass(v) { enterClass = v; },
     feedEl, infoSheet, infoCard,
     relTime, hasFullText, changeFontScale, safeLink, thumbUrl, attachImageFallback, buildPhoto,
+    buildMediaState, updateStoryMedia,
     buildShareBtn, buildSaveBtn, toast, report, saveStore, saveSavedLocal, saveMutedLocal,
     saveArticleToPhone, invalidateItems, currentItems, currentItem, comingItems, syncSearchUi,
     renderTabs, renderDeck, installLate

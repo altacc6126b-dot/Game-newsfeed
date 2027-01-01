@@ -428,10 +428,7 @@
       sheet.dataset.sig = sig;
       sheet.scrollTop = top;
     }
-    const media = storyEl.querySelector(".story-media");
-    if (item.image && media && !media.querySelector(".photo")) {
-      media.appendChild(B.buildPhoto(item));
-    }
+    B.updateStoryMedia(item);
   }
 
   function syncLiveItem(item, fs) {
@@ -499,6 +496,7 @@
         fs.loadingArticles.delete(item.id);
         if (B.activeFeedId !== feedId) return;
         const live = B.currentItem();
+        if (live && live.id === item.id) B.updateStoryMedia(live);
         if (fs.expanded && live && live.id === item.id) refreshExpanded(live);
       });
   }
