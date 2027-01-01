@@ -1333,12 +1333,12 @@ async function serveMinifiedScript(request, env) {
   return new Response(request.method === "HEAD" ? null : hit.body, { status: 200, headers });
 }
 
-// Warm the edge cache with the first pictures of the feed, 600 px WebP only
-// (the size the page asks for). A small pool of 4 keeps the load light.
+// Warm the edge cache with the first 12 pictures of the feed, 600 px WebP only
+// (the size the page asks for). A small pool keeps the load light.
 async function warmTopImages(items) {
   if (typeof caches === "undefined" || !caches.default) return;
   const WARM_W = 600;
-  const WARM_MAX = 6;
+  const WARM_MAX = 12;
   const seen = new Set();
   const jobs = [];
   for (const it of items || []) {
@@ -1741,7 +1741,7 @@ async function handleApi(request, url, ctx) {
 // Reads every feed fresh. If a feed fails or the feed is nearly empty, it sends
 // one short message to ALERT_WEBHOOK_URL (a Discord or Slack webhook URL, set as
 // a Worker secret). Without that secret, the check only runs and logs.
-async function runHealthCheck(env) {
+async function runHealthCheck(env, ctx) {
   const problems = [];
   const failedAll = [];
   let stories = 0;
@@ -1750,7 +1750,7 @@ async function runHealthCheck(env) {
     const label = fid === "ai" ? "AI feed" : "Game feed";
     let data = null;
     try {
-      data = await refresh(fid, null);
+      data = await refresh(fid, ctx);
     } catch (err) {
       problems.push("Feed failed (" + label + "): " + String(err && err.message || err));
       continue;
@@ -1867,8 +1867,8 @@ export default {
     }
     return env.ASSETS.fetch(request);
   },
-  async scheduled(event, env) {
-    const result = await runHealthCheck(env);
+  async scheduled(event, env, ctx) {
+    const result = await runHealthCheck(env, ctx);
     console.log("health check", JSON.stringify(result));
     if (result.problems.length) {
       // Fail the cron run in the dashboard when something is wrong, so it is visible.
