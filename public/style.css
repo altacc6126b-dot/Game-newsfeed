@@ -438,6 +438,9 @@ h1 {
   color: #7a7393;
   box-shadow: 0 4px 12px rgba(35, 28, 76, 0.08);
   animation: none;
+  padding: 10px 18px;
+  font-size: 1.05rem;
+  font-weight: 700;
 }
 @keyframes mediaStateIn {
   from { opacity: 0; transform: translate(-50%, -50%) scale(0.94); }
