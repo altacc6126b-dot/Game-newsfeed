@@ -1150,7 +1150,9 @@ function lightFeedJson(feedId, data) {
   return fs.light.json;
 }
 
-async function refresh(feedId) {
+// warm=false skips the top-image warm-up; /api/health checks both feeds and
+// does not need it. Same flag and behavior as site/worker.js.
+async function refresh(feedId, warm = true) {
   const fs = feedsState[feedId];
   const cfg = FEED_SETTINGS[feedId];
   if (fs.inflight) return fs.inflight;
@@ -1204,7 +1206,7 @@ async function refresh(feedId) {
     prewarmFeedCompression(feedId, data);
     rebuildAllowedImages();
     enrichAll(built.items).catch(() => {});
-    warmTopImages(built.items).catch(() => {});
+    if (warm) warmTopImages(built.items).catch(() => {});
     return data;
   })();
   try {
@@ -1215,17 +1217,17 @@ async function refresh(feedId) {
   }
 }
 
-async function getNews(feedId, force) {
+async function getNews(feedId, force, warm = true) {
   const fs = feedsState[feedId];
   if (!force && fs.cache.data && Date.now() - fs.cache.time < CACHE_TTL_MS) return fs.cache.data;
   // An older cached feed (under 1 hour) is sent at once and refreshed in the
   // background, so a visitor never waits for all the feeds to load. A partial
   // feed is never sent stale: wait for the retry instead.
   if (!force && fs.cache.data && Date.now() - fs.cache.time < 60 * 60 * 1000 && !fs.cache.data.partial) {
-    refresh(feedId).catch(() => {});
+    refresh(feedId, warm).catch(() => {});
     return fs.cache.data;
   }
-  return refresh(feedId);
+  return refresh(feedId, warm);
 }
 
 // Find a story by id in either feed. On a cold start, load the feeds first.
@@ -1237,7 +1239,8 @@ async function findStoryForArticle(id) {
   }
   for (const fid of FEED_IDS) {
     try {
-      const data = await getNews(fid, false);
+      // Feed data only; no image warm-up for a story lookup.
+      const data = await getNews(fid, false, false);
       const item = data.items.find((it) => it.id === id);
       if (item) return item;
     } catch { /* try the next feed */ }
@@ -1562,7 +1565,8 @@ const server = http.createServer(async (req, res) => {
         let lastError = "";
         for (const fid of FEED_IDS) {
           try {
-            const data = await getNews(fid, false);
+            // No image warm-up here: health checks only need the source status.
+            const data = await getNews(fid, false, false);
             const failed = (data.sources || []).filter((s) => !s.ok);
             const feedOk = failed.length === 0 && (data.items || []).length > 0;
             if (!feedOk) ok = false;

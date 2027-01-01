@@ -27,7 +27,7 @@ const gameFeeds = [
   { name: "Steam Deals", url: "https://game-deals.app/rss/discounts/steam", kind: "deal", topic: "deals" },
   { name: "GOG Deals", url: "https://game-deals.app/rss/discounts/gog", kind: "deal", topic: "deals" },
   { name: "Free Games", url: "https://game-deals.app/rss/free", kind: "deal", topic: "deals" },
-  { name: "GamerPower Giveaways", url: "https://gamerpower.com/rss/games", kind: "deal", topic: "deals" },
+  { name: "Indie Game Bundles", url: "https://www.indiegamebundles.com/feed/", kind: "deal", topic: "deals" },
   { name: "GG.deals Freebies", url: "https://gg.deals/us/news/freebies/feed/", kind: "deal", topic: "deals" }
 ];
 

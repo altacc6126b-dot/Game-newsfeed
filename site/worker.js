@@ -18,7 +18,7 @@ const FEEDS = [
   { name: "Steam Deals", url: "https://game-deals.app/rss/discounts/steam", kind: "deal", topic: "deals" },
   { name: "GOG Deals", url: "https://game-deals.app/rss/discounts/gog", kind: "deal", topic: "deals" },
   { name: "Free Games", url: "https://game-deals.app/rss/free", kind: "deal", topic: "deals" },
-  { name: "GamerPower Giveaways", url: "https://gamerpower.com/rss/games", kind: "deal", topic: "deals" },
+  { name: "Indie Game Bundles", url: "https://www.indiegamebundles.com/feed/", kind: "deal", topic: "deals" },
   { name: "GG.deals Freebies", url: "https://gg.deals/us/news/freebies/feed/", kind: "deal", topic: "deals" }
 ];
 
@@ -1119,7 +1119,10 @@ function buildFeed(allItems, feedId) {
 }
 
 
-async function refresh(feedId, ctx) {
+// warm=false skips the top-image warm-up. Health checks and the cron run call
+// refresh for both feeds in one invocation; image warming would push that past
+// the Worker subrequest limit and make the AI sources fail.
+async function refresh(feedId, ctx, warm = true) {
   // Each request does its own refresh. Do not share an in-flight Promise
   // between requests (see the note above completeArticle).
   const fs = feedsState[feedId];
@@ -1179,7 +1182,7 @@ async function refresh(feedId, ctx) {
   }
   // Put the top story pictures in the edge cache now, so the first visitor
   // in each area gets them at once instead of waiting for a resize helper.
-  if (ctx && ctx.waitUntil) {
+  if (warm && ctx && ctx.waitUntil) {
     try { ctx.waitUntil(warmTopImages(data.items).catch(() => {})); } catch { /* optional */ }
   }
   return data;
@@ -1437,12 +1440,12 @@ function lightFeedJson(feedId, data) {
   return json;
 }
 
-function startBackgroundRefresh(feedId, ctx) {
+function startBackgroundRefresh(feedId, ctx, warm = true) {
   const fs = feedsState[feedId];
   if (!ctx || !ctx.waitUntil || fs.refreshing) return;
   fs.refreshing = true;
   try {
-    ctx.waitUntil(refresh(feedId, ctx).catch(() => {}).finally(() => { fs.refreshing = false; }));
+    ctx.waitUntil(refresh(feedId, ctx, warm).catch(() => {}).finally(() => { fs.refreshing = false; }));
   } catch { fs.refreshing = false; }
 }
 
@@ -1455,7 +1458,7 @@ function useFeed(feedId, data) {
   return data;
 }
 
-async function getNews(feedId, force, ctx) {
+async function getNews(feedId, force, ctx, warm = true) {
   const fs = feedsState[feedId];
   const now = Date.now();
   if (!force && fs.memCache.data && now - fs.memCache.time < CACHE_TTL_MS) return fs.memCache.data;
@@ -1463,7 +1466,7 @@ async function getNews(feedId, force, ctx) {
   // background, so the page opens fast and no request waits for the feeds.
   // A partial feed is never sent stale: wait for the retry instead.
   if (!force && fs.memCache.data && now - fs.memCache.time < 60 * 60 * 1000 && !fs.memCache.data.partial) {
-    startBackgroundRefresh(feedId, ctx);
+    startBackgroundRefresh(feedId, ctx, warm);
     return fs.memCache.data;
   }
   if (!force && typeof caches !== "undefined" && caches.default) {
@@ -1478,14 +1481,14 @@ async function getNews(feedId, force, ctx) {
         const maxAge = data && data.partial ? 2 * 60 * 1000 : 60 * 60 * 1000;
         if (data && Array.isArray(data.items) && data.items.length && Number.isFinite(gen) && Date.now() - gen < maxAge) {
           useFeed(feedId, data);
-          if (Date.now() - gen >= CACHE_TTL_MS && !data.partial) startBackgroundRefresh(feedId, ctx);
+          if (Date.now() - gen >= CACHE_TTL_MS && !data.partial) startBackgroundRefresh(feedId, ctx, warm);
           return data;
         }
       }
     } catch { /* cache is optional */ }
   }
   try {
-    return await refresh(feedId, ctx);
+    return await refresh(feedId, ctx, warm);
   } catch (err) {
     if (fs.memCache.data) return fs.memCache.data;
     throw err;
@@ -1524,7 +1527,9 @@ async function handleApi(request, url, ctx) {
       // Cold start: let each feed load, then look in it.
       for (const fid of FEED_IDS) {
         try {
-          const data = await getNews(fid, false, ctx);
+          // Load feeds for the story only; image warming would use subrequests
+          // that the article fetch needs.
+          const data = await getNews(fid, false, ctx, false);
           anyFeed = true;
           const it = data.items.find((x) => x.id === id);
           if (it) { item = it; break; }
@@ -1567,7 +1572,8 @@ async function handleApi(request, url, ctx) {
       let lastError = "";
       for (const fid of FEED_IDS) {
         try {
-          const data = await getNews(fid, false, ctx);
+          // No image warm-up here: both feeds share one subrequest budget.
+          const data = await getNews(fid, false, ctx, false);
           const failed = data.sources.filter((s) => !s.ok);
           const feedOk = failed.length === 0 && data.items.length > 0;
           if (!feedOk) ok = false;
@@ -1646,7 +1652,7 @@ async function handleApi(request, url, ctx) {
     if (!(await isAllowedImage(u))) {
       for (const fid of FEED_IDS) {
         if (feedsState[fid].memCache.data) continue;
-        try { await getNews(fid, false, ctx); } catch { /* keep the 404 below */ }
+        try { await getNews(fid, false, ctx, false); } catch { /* keep the 404 below */ }
         if (await isAllowedImage(u)) break;
       }
     }
@@ -1758,7 +1764,8 @@ async function runHealthCheck(env, ctx) {
     const label = fid === "ai" ? "AI feed" : "Game feed";
     let data = null;
     try {
-      data = await refresh(fid, ctx);
+      // No image warm-up here: both feeds share one subrequest budget.
+      data = await refresh(fid, ctx, false);
     } catch (err) {
       problems.push("Feed failed (" + label + "): " + String(err && err.message || err));
       continue;
