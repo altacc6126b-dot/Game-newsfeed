@@ -1179,8 +1179,12 @@ h1 {
   }
   .story-media {
     /* Relative keeps the "No image" chip centred in the media box, not over
-       the title or snippet when the media area is short. */
+       the title or snippet when the media area is short. The old absolute
+       top/bottom values must not offset it in the column flow, or the image
+       is pushed down onto the title. */
     position: relative;
+    top: auto;
+    bottom: auto;
     flex: 1 1 auto;
     min-height: 96px;
     width: 100%;

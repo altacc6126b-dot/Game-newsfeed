@@ -18,6 +18,9 @@ const AI_NEWS_WINDOW_H = 72;
 const AI_DEAL_WINDOW_H = 168;
 const ENRICH_CONCURRENCY = 10;
 const MAX_CONTENT_CHARS = 12000;
+// Total wait for all feeds in one refresh. A hung feed must not hold the first
+// page load for tens of seconds. Same budget and helper as site/worker.js.
+const FEED_BUDGET_MS = 5000;
 
 const FEED_IDS = ["game", "ai"];
 const FEED_SETTINGS = {
@@ -446,9 +449,12 @@ function parseFeed(xml, feed) {
   return items;
 }
 
-async function fetchFeed(feed) {
+async function fetchFeed(feed, deadline) {
   let lastErr;
+  const pause = 400;
   for (let attempt = 0; attempt < 2; attempt++) {
+    const left = deadline ? deadline - Date.now() : 9000;
+    if (left <= 300) break;
     try {
       const res = await fetch(feed.url, {
         headers: {
@@ -456,17 +462,17 @@ async function fetchFeed(feed) {
           Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml, */*"
         },
         redirect: "follow",
-        signal: AbortSignal.timeout(20000)
+        signal: AbortSignal.timeout(Math.min(9000, left))
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const xml = await res.text();
       return parseFeed(xml, feed);
     } catch (err) {
       lastErr = err;
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 800));
+      if (attempt === 0 && deadline - Date.now() > pause + 300) await new Promise((r) => setTimeout(r, pause));
     }
   }
-  throw lastErr;
+  throw lastErr || new Error("Feed timed out");
 }
 
 // Video pages (for example GameSpot /videos/...) carry only a short
@@ -1149,7 +1155,8 @@ async function refresh(feedId) {
   const cfg = FEED_SETTINGS[feedId];
   if (fs.inflight) return fs.inflight;
   fs.inflight = (async () => {
-    const results = await Promise.allSettled(cfg.list.map(fetchFeed));
+    const deadline = Date.now() + FEED_BUDGET_MS;
+    const results = await Promise.allSettled(cfg.list.map((feed) => fetchFeed(feed, deadline)));
     const all = [];
     const sources = [];
     results.forEach((r, i) => {
