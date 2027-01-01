@@ -6,7 +6,10 @@ const SHELL = ["/", "/style.css", "/app.js", "/app-late.js", "/manifest.webmanif
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()).catch(() => self.skipWaiting())
+    caches.open(CACHE)
+      .then((cache) => cache.addAll(SHELL))
+      .then(() => self.skipWaiting())
+      .catch((err) => console.warn("shell cache install failed", err))
   );
 });
 
@@ -43,7 +46,7 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          if (res && res.ok) {
+          if (res && res.ok && url.pathname === "/") {
             const copy = res.clone();
             caches.open(CACHE).then((cache) => cache.put("/", copy)).catch(() => {});
           }
