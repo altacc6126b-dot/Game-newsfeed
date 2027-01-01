@@ -21,7 +21,8 @@ more AI articles. Do not break the Gaming feed. Push to `main`.
 
 `dc38ae1` added the swipeable AI feed with its own sources, tabs, and state
 (this is the base for this pass). `422a401` made Node and Worker retry
-partial feeds after two minutes.
+partial feeds after two minutes (later changed to stale-while-revalidate: a
+partial feed is served stale for up to 1 hour while a background refresh retries).
 
 In this audit pass:
 
@@ -51,7 +52,8 @@ In this audit pass:
   - Service worker cache moved to `dgf-shell-v16`.
 - `a5aa7a2` (Never send a stale partial feed; retry at once): Node server and
   Worker skip the stale branch when a feed is partial. The Worker edge accepts
-  a partial copy only if it is less than 2 minutes old.
+  a partial copy only if it is less than 2 minutes old. (Superseded: partial
+  feeds are now served stale for up to 1 hour while a background refresh retries.)
 - `40e195f` (Update AI stress test for 26 sources): test count update for the
   26-source trial. `a2d89a9` put the count back to 22.
 - `a2d89a9` (Keep the AI feed at 22 sources and warm fewer pictures for Worker
@@ -110,8 +112,9 @@ All numbers below were run in this pass. They are observations, not promises.
    the Worker running out of subrequests (limit 50) on a cold or forced load.
    Options: do less work per source (fewer warmed pictures), retry only the
    failed sources inside the Worker, or warm the feed on the existing daily
-   cron. Keep the rule that a stale partial feed is never served (edge partial
-   only under 2 minutes). Keep 22 AI sources unless work per source goes down.
+   cron. Keep the partial-feed rule: fresh for 2 minutes, then served stale
+   for up to 1 hour while a background refresh retries (edge partial kept for
+   the same hour). Keep 22 AI sources unless work per source goes down.
 2. Test on a real phone. Find and fix the remaining short-landscape title clip
    at 568x320 with 150% text. Check touch targets, safe areas, and the on-hold
    look on a real device.
@@ -148,15 +151,16 @@ All numbers below were run in this pass. They are observations, not promises.
   parameters removed, free-deal same-store window of 75 minutes, Epic mobile
   separate from Epic main; news near-duplicate thresholds and `seriesNumbers`
   (do not merge Part 2 and Part 3, or Version 2.0 and other versions).
-- Keep the partial-feed rules: no stale partial feed from Node or Worker; the
-  edge accepts a partial copy only if it is under 2 minutes old.
+- Keep the partial-feed rules: fresh for 2 minutes, then served stale for up
+  to 1 hour while a background refresh retries; Node, Worker memory and the
+  Worker edge all use the same 1-hour stale window.
 - Keep article cleaning: HTML strip loop, bot-check reject, promo/paywall tail
   cut, missing-summary fill from article text. Worker must invalidate the
   light JSON when a summary changes.
 - Offline behavior: `/api/` is never cached by the service worker. Opened
   articles are cached on the phone. Failed images are hidden.
 - There is no build step; `public/` is served as is. When shell files change,
-  bump the service worker cache name (now `dgf-shell-v16`) in `public/sw.js`.
+  bump the service worker cache name (now `dgf-shell-v19`) in `public/sw.js`.
 - Do not write secrets into files or commands. Push with the existing GitHub
   token via the credential helper; do not print it.
 - Report only what was run. Say clearly what was not checked.
@@ -210,9 +214,9 @@ Rules:
   sources, search, caches). Text size is shared.
 - Keep server.js, feeds.js, classify.js, and site/worker.js in sync when both
   sides are affected.
-- Keep the dedupe rules and the no-stale-partial-feed rule.
+- Keep the dedupe rules and the partial-feed stale-while-revalidate rule.
 - Do not add an AI source that fails or mostly gives short articles.
-- Bump the service worker cache name (currently dgf-shell-v16) when shell
+- Bump the service worker cache name (currently dgf-shell-v19) when shell
   files change. No build step.
 - Do not invent numbers. Run the check and report only what you saw.
 - Say clearly what you could not check (no real phone test).

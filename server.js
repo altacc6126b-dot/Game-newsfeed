@@ -8,7 +8,9 @@ const { classify, classifyAi, isAiRelevant, isHiddenSwitch2Exclusive, isSportsOr
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, "public");
-const CACHE_TTL_MS = 10 * 60 * 1000; // refresh data every 10 minutes
+const CACHE_TTL_MS = 10 * 60 * 1000; // complete feed refreshes every 10 minutes
+const PARTIAL_CACHE_TTL_MS = 2 * 60 * 1000; // partial feed retries every 2 minutes
+const STALE_WINDOW_MS = 60 * 60 * 1000; // cached data is served stale for up to 1 hour
 const NEWS_WINDOW_H = 72;
 const DEAL_WINDOW_H = 168;
 const MAX_PER_FEED = 14;
@@ -1198,6 +1200,7 @@ async function refresh(feedId, warm = true) {
     // If every feed failed or gave nothing, keep the last good feed.
     if (built.items.length === 0 && fs.cache.data && fs.cache.data.items.length) {
       fs.cache.time = Date.now() - CACHE_TTL_MS + 60 * 1000; // try again in a minute
+      fs.cache.keepStale = true; // keep serving the last good feed during a total outage
       fs.inflight = null;
       return fs.cache.data;
     }
@@ -1206,8 +1209,10 @@ async function refresh(feedId, warm = true) {
       fs.inflight = null;
       throw new Error("No stories available");
     }
-    // A partial feed (a source failed) stays in cache for 2 minutes only, then
-    // the next request tries again. A complete feed stays for the full TTL.
+    // A partial feed (a source failed) is fresh for 2 minutes only, so the next
+    // request tries again. After that it is served stale while a background
+    // refresh retries, for up to the same 1-hour stale window as a complete
+    // feed. A complete feed stays fresh for the full TTL.
     const anyFailed = sources.some((s) => !s.ok);
     const data = {
       generatedAt: new Date().toISOString(),
@@ -1220,7 +1225,7 @@ async function refresh(feedId, warm = true) {
     };
     // Answer at once with the feed. Full articles and missing images fill in
     // from the background, so the first page never waits for them.
-    fs.cache = { time: anyFailed ? Date.now() - CACHE_TTL_MS + 2 * 60 * 1000 : Date.now(), data };
+    fs.cache = { time: anyFailed ? Date.now() - CACHE_TTL_MS + PARTIAL_CACHE_TTL_MS : Date.now(), data };
     fs.inflight = null;
     prewarmFeedCompression(feedId, data);
     rebuildAllowedImages();
@@ -1238,13 +1243,23 @@ async function refresh(feedId, warm = true) {
   }
 }
 
+// A partial feed is fresh for only 2 minutes, but it may be served stale for
+// the full hour. Measure that window from generatedAt, not from cache.time,
+// which is shifted so the 2-minute partial fresh TTL works with CACHE_TTL_MS.
+function feedAgeMs(data) {
+  const gen = Date.parse((data && data.generatedAt) || "");
+  return Number.isFinite(gen) ? Math.max(0, Date.now() - gen) : Infinity;
+}
+
 async function getNews(feedId, force, warm = true) {
   const fs = feedsState[feedId];
   if (!force && fs.cache.data && Date.now() - fs.cache.time < CACHE_TTL_MS) return fs.cache.data;
-  // An older cached feed (under 1 hour) is sent at once and refreshed in the
+  // A cached feed under an hour old is sent at once and refreshed in the
   // background, so a visitor never waits for all the feeds to load. A partial
-  // feed is never sent stale: wait for the retry instead.
-  if (!force && fs.cache.data && Date.now() - fs.cache.time < 60 * 60 * 1000 && !fs.cache.data.partial) {
+  // feed's 2-minute fresh TTL has already expired here, so this is its retry
+  // point. A partial feed older than 1 hour waits for the refresh like any
+  // other expired cache.
+  if (!force && fs.cache.data && (fs.cache.keepStale || feedAgeMs(fs.cache.data) < STALE_WINDOW_MS)) {
     refresh(feedId, warm).catch(() => {});
     return fs.cache.data;
   }

@@ -171,7 +171,9 @@ function classifyAi(item, feed) {
 
 /* ===== Settings ===== */
 
-const CACHE_TTL_MS = 10 * 60 * 1000;
+const CACHE_TTL_MS = 10 * 60 * 1000; // complete feed refreshes every 10 minutes
+const PARTIAL_CACHE_TTL_MS = 2 * 60 * 1000; // partial feed retries every 2 minutes
+const STALE_WINDOW_MS = 60 * 60 * 1000; // cached data is served stale for up to 1 hour
 const NEWS_WINDOW_H = 72;
 const DEAL_WINDOW_H = 168;
 const MAX_PER_FEED = 14;
@@ -1150,14 +1152,17 @@ async function refresh(feedId, ctx, warm = true) {
   // If every feed failed or gave nothing, keep the last good feed.
   if (built.items.length === 0 && fs.memCache.data && fs.memCache.data.items.length) {
     fs.memCache.time = Date.now() - CACHE_TTL_MS + 60 * 1000; // try again in a minute
+    fs.memCache.keepStale = true; // keep serving the last good feed during a total outage
     return fs.memCache.data;
   }
   // Never cache or return an empty feed when there is no previous one.
   if (built.items.length === 0) {
     throw new Error("No stories available");
   }
-  // A partial feed (a source failed) stays in cache for 2 minutes only, then
-  // the next request tries again. A complete feed stays for the full TTL.
+  // A partial feed (a source failed) is fresh for 2 minutes only, so the next
+  // request tries again. After that it is served stale while a background
+  // refresh retries, for up to the same 1-hour stale window as a complete
+  // feed. A complete feed stays fresh for the full TTL.
   const anyFailed = sources.some((s) => !s.ok);
   const data = {
     generatedAt: new Date().toISOString(),
@@ -1168,17 +1173,17 @@ async function refresh(feedId, ctx, warm = true) {
     partial: anyFailed,
     sources
   };
-  fs.memCache = { time: anyFailed ? Date.now() - CACHE_TTL_MS + 2 * 60 * 1000 : Date.now(), data };
+  fs.memCache = { time: anyFailed ? Date.now() - CACHE_TTL_MS + PARTIAL_CACHE_TTL_MS : Date.now(), data };
   rebuildAllowedImages();
   // Keep the edge copy fresh too, so a new Worker instance answers at once.
-  // Write it in the background so the refresh reply is not held up. A partial
-  // feed gets a short edge lifetime, so other instances retry soon too. A
-  // complete feed stays for the same hour getNews() and the page preload
-  // accept as stale, so an isolate restart inside that hour stays warm.
+  // Write it in the background so the refresh reply is not held up. Complete
+  // and partial feeds both get the full 1-hour edge lifetime: getNews(),
+  // useFreshEdgeFeed() and the page preload accept either as stale for that
+  // hour, so an isolate restart stays warm while a partial feed retries.
   if (typeof caches !== "undefined" && caches.default) {
     const put = caches.default.put(
       feedCacheKey(feedId),
-      new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=" + (anyFailed ? 120 : 3600) } })
+      new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=" + STALE_WINDOW_MS / 1000 } })
     ).catch(() => {});
     if (ctx && ctx.waitUntil) { try { ctx.waitUntil(put); } catch { /* ignore */ } }
   }
@@ -1461,31 +1466,44 @@ function startBackgroundRefresh(feedId, ctx, warm = true) {
   } catch { fs.refreshing = false; }
 }
 
+// A partial feed is fresh for only 2 minutes, but it may be served stale for
+// the full hour. Measure that window from generatedAt, not from memCache.time,
+// which useFeed() shifts so the 2-minute partial fresh TTL works with
+// CACHE_TTL_MS. Same helper and behavior as server.js.
+function feedAgeMs(data) {
+  const gen = Date.parse((data && data.generatedAt) || "");
+  return Number.isFinite(gen) ? Math.max(0, Date.now() - gen) : Infinity;
+}
+function feedFreshTtlMs(data) {
+  return data && data.partial ? PARTIAL_CACHE_TTL_MS : CACHE_TTL_MS;
+}
+
 function useFeed(feedId, data) {
   const gen = Date.parse(data.generatedAt || 0);
   const age = Math.max(0, Date.now() - gen);
   // A partial feed is fresh only until 2 minutes after it was generated, even
-  // if this instance read the edge copy late.
+  // if this instance read the edge copy late. The stale window uses
+  // generatedAt (see feedAgeMs), so this shifted timer does not shorten it.
   const time = data.partial
-    ? (Number.isFinite(gen) ? gen + 2 * 60 * 1000 - CACHE_TTL_MS : Date.now() - CACHE_TTL_MS + 2 * 60 * 1000)
+    ? (Number.isFinite(gen) ? gen + PARTIAL_CACHE_TTL_MS - CACHE_TTL_MS : Date.now() - CACHE_TTL_MS + PARTIAL_CACHE_TTL_MS)
     : Date.now() - age;
   feedsState[feedId].memCache = { time, data };
   rebuildAllowedImages();
   return data;
 }
 
-// Read a still-fresh feed edge copy without ever starting a feed refresh.
+// Read a feed edge copy under an hour old without ever starting a feed refresh.
 // Used by /api/img on a cold isolate: it may fill the image allow-list from an
 // existing feed, but an arbitrary image request must not fetch 18-40 feeds.
+// Complete and partial copies are accepted for the same hour; the short partial
+// freshness still applies to later /api/news decisions via useFeed().
 async function useFreshEdgeFeed(feedId) {
   if (typeof caches === "undefined" || !caches.default) return null;
   try {
     const hit = await caches.default.match(feedCacheKey(feedId));
     if (!hit) return null;
     const data = await hit.json();
-    const gen = data && Date.parse(data.generatedAt || 0);
-    const maxAge = data && data.partial ? 2 * 60 * 1000 : 60 * 60 * 1000;
-    if (data && Array.isArray(data.items) && data.items.length && Number.isFinite(gen) && Date.now() - gen < maxAge) {
+    if (data && Array.isArray(data.items) && data.items.length && feedAgeMs(data) < STALE_WINDOW_MS) {
       return useFeed(feedId, data);
     }
   } catch { /* cache is optional */ }
@@ -1496,10 +1514,12 @@ async function getNews(feedId, force, ctx, warm = true) {
   const fs = feedsState[feedId];
   const now = Date.now();
   if (!force && fs.memCache.data && now - fs.memCache.time < CACHE_TTL_MS) return fs.memCache.data;
-  // An older cached feed (under 1 hour) is sent at once. It updates in the
+  // A cached feed under an hour old is sent at once. It updates in the
   // background, so the page opens fast and no request waits for the feeds.
-  // A partial feed is never sent stale: wait for the retry instead.
-  if (!force && fs.memCache.data && now - fs.memCache.time < 60 * 60 * 1000 && !fs.memCache.data.partial) {
+  // A partial feed's 2-minute fresh TTL has already expired here, so this is
+  // its retry point. A partial feed older than 1 hour waits for the refresh
+  // like any other expired cache.
+  if (!force && fs.memCache.data && (fs.memCache.keepStale || feedAgeMs(fs.memCache.data) < STALE_WINDOW_MS)) {
     startBackgroundRefresh(feedId, ctx, warm);
     return fs.memCache.data;
   }
@@ -1508,14 +1528,13 @@ async function getNews(feedId, force, ctx, warm = true) {
       const hit = await caches.default.match(feedCacheKey(feedId));
       if (hit) {
         const data = await hit.json();
-        const gen = data && Date.parse(data.generatedAt || 0);
-        // Use the edge copy while it is under an hour old (2 minutes for a
-        // partial feed). If it passed the 10 minute TTL, show it at once and
-        // refresh in the background.
-        const maxAge = data && data.partial ? 2 * 60 * 1000 : 60 * 60 * 1000;
-        if (data && Array.isArray(data.items) && data.items.length && Number.isFinite(gen) && Date.now() - gen < maxAge) {
+        const age = feedAgeMs(data);
+        // Use complete and partial edge copies for the full hour. If a copy
+        // passed its fresh TTL (10 minutes complete, 2 minutes partial), show
+        // it at once and refresh in the background.
+        if (data && Array.isArray(data.items) && data.items.length && age < STALE_WINDOW_MS) {
           useFeed(feedId, data);
-          if (Date.now() - gen >= CACHE_TTL_MS && !data.partial) startBackgroundRefresh(feedId, ctx, warm);
+          if (age >= feedFreshTtlMs(data)) startBackgroundRefresh(feedId, ctx, warm);
           return data;
         }
       }
@@ -1850,8 +1869,9 @@ async function pageImagePreloadLink(request, res) {
       const hit = await caches.default.match(feedCacheKey("game"));
       if (hit) {
         const edge = await hit.json();
-        const gen = edge && Date.parse(edge.generatedAt || 0);
-        if (edge && Array.isArray(edge.items) && edge.items.length && Number.isFinite(gen) && Date.now() - gen < 60 * 60 * 1000) {
+        // Any complete or partial edge copy under an hour old can supply the
+        // first story picture.
+        if (edge && Array.isArray(edge.items) && edge.items.length && feedAgeMs(edge) < STALE_WINDOW_MS) {
           data = useFeed("game", edge);
         }
       }

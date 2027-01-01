@@ -672,6 +672,7 @@ h1 {
   transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
 }
 .hide-btn:hover { border-color: var(--red); background: rgba(255, 228, 230, 0.96); color: #a3262f; }
+.card-actions .restore-btn:hover { border-color: var(--green); background: rgba(226, 246, 237, 0.96); color: #136b4b; }
 
 /* Swipe direction chip */
 .swipe-chip {

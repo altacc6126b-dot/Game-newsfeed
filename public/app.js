@@ -9,6 +9,7 @@
     { id: "releases", label: "Releases & Trailers", tags: ["releases", "trailers"] },
     { id: "deals", label: "Deals", tags: ["deals"] },
     { id: "saved", label: "Saved" },
+    { id: "hidden", label: "Hidden" },
     { id: "coming", label: "Coming soon" }
   ];
 
@@ -19,6 +20,7 @@
     { id: "agents", label: "Coding Agents", tags: ["agents"] },
     { id: "apps", label: "Apps & Beginner", tags: ["apps"] },
     { id: "saved", label: "Saved" },
+    { id: "hidden", label: "Hidden" },
     { id: "coming", label: "Coming soon" }
   ];
 
@@ -73,6 +75,10 @@
   const PULL_GO = 90;       // how far you must pull down on the first story to refresh (px)
   const FEED_GO = 60;       // how far you must drag sideways to change feed (px)
   const SWIPE_MS = 110;     // story and feed exit animation (ms)
+  const HIDDEN_TTL = 72 * 60 * 60 * 1000; // hidden snapshots expire after 72 hours
+  const HIDDEN_MAX = 200;   // at most this many hidden snapshots per feed
+  const HIDDEN_CHARS_MAX = 300000; // content + summary characters kept per feed
+  const HIDDEN_PRUNE_MS = 30 * 60 * 1000; // clean expired snapshots while open
 
   let fontScale = 1;
 
@@ -90,6 +96,7 @@
       read: new Set(),
       deleted: new Set(),
       saved: [],
+      hidden: [],
       muted: new Set(),
       query: "",
       searchOpen: false,
@@ -155,7 +162,7 @@
   const brandTitleEl = document.getElementById("brandTitle");
   const feedSwitchEl = document.getElementById("feedSwitch");
 
-  /* ===== Saved state (read, hidden, saved, muted sources) ===== */
+  /* ===== Saved state (read, hidden recycle bin, saved, muted sources) ===== */
 
   function loadStore(fs) {
     if (fs.storeLoaded) return;
@@ -174,6 +181,10 @@
       if (Array.isArray(s)) fs.saved = s.filter((x) => x && x.id && x.title);
     } catch (e) { /* no saved stories */ }
     try {
+      const h = JSON.parse(localStorage.getItem(k("hidden")) || "[]");
+      if (Array.isArray(h)) fs.hidden = h.filter((x) => x && x.id && x.title);
+    } catch (e) { /* no hidden stories */ }
+    try {
       const m = JSON.parse(localStorage.getItem(k("mutedSources")) || "[]");
       if (Array.isArray(m)) m.forEach((name) => fs.muted.add(String(name)));
     } catch (e) { /* no muted sources */ }
@@ -189,6 +200,10 @@
       const f = Number(localStorage.getItem(FONT_KEY) || 1);
       if (Number.isFinite(f) && f >= 0.8 && f <= 1.5) fontScale = f;
     } catch (e) { /* default text size */ }
+    // Hidden snapshots can use article text saved on the phone, and anything
+    // older than 72 hours is cleared now. The deleted tombstones stay.
+    applyPhoneArticles(fs.hidden, fs);
+    pruneHidden(fs);
   }
 
   function saveStore(fs) {
@@ -203,6 +218,10 @@
     fs = fs || state;
     try { localStorage.setItem(storageKey(fs.id, "saved"), JSON.stringify(fs.saved)); } catch (e) { /* storage full */ }
   }
+  function saveHiddenLocal(fs) {
+    fs = fs || state;
+    try { localStorage.setItem(storageKey(fs.id, "hidden"), JSON.stringify(fs.hidden)); } catch (e) { report("storage_fail"); }
+  }
   function saveMutedLocal(fs) {
     fs = fs || state;
     try { localStorage.setItem(storageKey(fs.id, "mutedSources"), JSON.stringify([...fs.muted])); } catch (e) { /* storage blocked */ }
@@ -210,6 +229,72 @@
   function saveSeenLocal(fs) {
     fs = fs || state;
     try { localStorage.setItem(storageKey(fs.id, "lastSeen"), String(fs.lastSeen)); } catch (e) { /* storage blocked */ }
+  }
+
+  /* ===== Hidden recycle bin ===== */
+
+  // Hidden snapshots are a 72 hour recycle bin, newest first. They never
+  // replace fs.deleted: pruning a snapshot leaves the tombstone that keeps the
+  // story out of the main feed, so an expired hidden story cannot come back
+  // until it leaves the server feed. The list is small enough for localStorage:
+  // at most HIDDEN_MAX entries and HIDDEN_CHARS_MAX content+summary characters.
+  function hiddenChars(it) {
+    return String((it && it.content) || "").length + String((it && it.summary) || "").length;
+  }
+
+  function pruneHidden(fs, now) {
+    fs = fs || state;
+    now = now || Date.now();
+    let changed = !Array.isArray(fs.hidden);
+    const source = Array.isArray(fs.hidden) ? fs.hidden : [];
+    const kept = [];
+    const seen = new Set();
+    for (const it of source) {
+      const at = Number(it && it.hiddenAt);
+      if (!it || !it.id || !it.title || !Number.isFinite(at) || now - at >= HIDDEN_TTL || seen.has(it.id)) {
+        changed = true;
+        continue;
+      }
+      seen.add(it.id);
+      kept.push(it);
+    }
+    if (kept.length > HIDDEN_MAX) {
+      kept.length = HIDDEN_MAX;
+      changed = true;
+    }
+    let chars = 0;
+    for (const it of kept) chars += hiddenChars(it);
+    while (kept.length && chars > HIDDEN_CHARS_MAX) {
+      chars -= hiddenChars(kept.pop());
+      changed = true;
+    }
+    if (!changed) return false;
+    fs.hidden = kept;
+    invalidateItems(true, fs);
+    saveHiddenLocal(fs);
+    return true;
+  }
+
+  // Clean every feed's recycle bin on a timer and when the page becomes
+  // visible. The active Hidden deck is redrawn if something expired.
+  function pruneAllHidden() {
+    let activeChanged = false;
+    for (const id of FEED_ORDER) {
+      const fs = FEEDS[id];
+      if (!fs.storeLoaded) continue;
+      if (pruneHidden(fs) && fs === state) activeChanged = true;
+    }
+    if (!activeChanged) return;
+    if (state.activeTab === "hidden") {
+      const items = currentItems();
+      if (state.index >= items.length) state.index = Math.max(0, items.length - 1);
+      state.expanded = false;
+      state.animating = false;
+      renderTabs();
+      renderDeck();
+    } else {
+      renderTabs();
+    }
   }
 
   /* ===== Helpers ===== */
@@ -263,6 +348,11 @@
     fs = fs || state;
     if (tabId === "saved") {
       return fs.saved.filter((it) => !fs.deleted.has(it.id) && matchesQuery(it, fs));
+    }
+    if (tabId === "hidden") {
+      // The recycle bin shows hidden snapshots even when their source is muted
+      // or their deleted tombstone is still set, just like Saved copies.
+      return fs.hidden.filter((it) => matchesQuery(it, fs));
     }
     if (tabId === "coming") return [];
     if (!fs.data) return [];
@@ -625,6 +715,54 @@
   }
   function isSaved(id) { return state.saved.some((s) => s.id === id); }
 
+  // Build a Hidden tab card's Restore button. Put the story back into this
+  // feed's data at its timestamp position, clear its deleted tombstone and
+  // remove its hidden snapshot.
+  function restoreHidden(item) {
+    const fs = state;
+    const snapIdx = fs.hidden.findIndex((s) => s.id === item.id);
+    if (snapIdx < 0) return;
+    const snap = fs.hidden[snapIdx];
+    fs.hidden.splice(snapIdx, 1);
+    fs.deleted.delete(item.id);
+    if (fs.data) {
+      const list = fs.data.items;
+      if (!list.some((it) => it.id === item.id)) {
+        const ts = Number(snap.timestamp) || 0;
+        let at = list.findIndex((it) => (Number(it.timestamp) || 0) < ts);
+        if (at < 0) at = list.length;
+        list.splice(at, 0, snap);
+      }
+    }
+    saveStore(fs);
+    saveHiddenLocal(fs);
+    invalidateItems(false, fs);
+    if (fs === state) {
+      if (state.activeTab === "hidden") {
+        const items = currentItems();
+        if (state.index >= items.length) state.index = Math.max(0, items.length - 1);
+        state.expanded = false;
+      }
+      renderTabs();
+      renderDeck();
+    }
+    toast("Story restored.");
+  }
+
+  function buildRestoreBtn(item) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "restore-btn";
+    b.textContent = "\u21A9 Restore";
+    b.title = "Put this story back in your feed";
+    b.setAttribute("aria-label", "Restore this story");
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      restoreHidden(item);
+    });
+    return b;
+  }
+
   function updateSaveButtons() {
     document.querySelectorAll("[data-save-id]").forEach((btn) => {
       const on = isSaved(btn.getAttribute("data-save-id"));
@@ -726,6 +864,7 @@
   /* ===== Tabs ===== */
 
   function renderTabs() {
+    pruneHidden(state);
     const tabs = state.def.tabs;
     // Count the stories for every tab in one pass over the feed, so a search
     // keystroke does not walk the list once per tab.
@@ -748,6 +887,7 @@
       }
     }
     counts.saved = state.saved.filter((it) => !state.deleted.has(it.id)).length;
+    counts.hidden = state.hidden.filter((it) => !hasQuery || matchesQuery(it, state)).length;
     counts.coming = comingItems().length;
     // Build the buttons once per feed, then only change the numbers and the
     // active mark. A search keystroke does not rebuild the tab row.
@@ -766,7 +906,19 @@
         btn.append(label, c);
         btn._count = c;
         btn.addEventListener("click", () => {
-          if (state.activeTab === tab.id) return;
+          const pruned = pruneHidden(state);
+          if (state.activeTab === tab.id) {
+            if (pruned) {
+              if (state.activeTab === "hidden") {
+                const items = currentItems();
+                if (state.index >= items.length) state.index = Math.max(0, items.length - 1);
+                state.expanded = false;
+              }
+              renderTabs();
+              if (state.activeTab === "hidden") renderDeck();
+            }
+            return;
+          }
           state.activeTab = tab.id;
           state.index = 0;
           state.expanded = false;
@@ -1187,17 +1339,21 @@
     }
     actions.appendChild(buildSaveBtn(item, ""));
     actions.appendChild(buildShareBtn(item, ""));
-    const hide = document.createElement("button");
-    hide.type = "button";
-    hide.className = "hide-btn";
-    hide.title = "Remove this story from your feed";
-    hide.setAttribute("aria-label", "Hide this story");
-    hide.textContent = "\u2715 Hide";
-    hide.addEventListener("click", (e) => {
-      e.stopPropagation();
-      hideCurrent();
-    });
-    actions.appendChild(hide);
+    if (state.activeTab === "hidden") {
+      actions.appendChild(buildRestoreBtn(item));
+    } else {
+      const hide = document.createElement("button");
+      hide.type = "button";
+      hide.className = "hide-btn";
+      hide.title = "Remove this story from your feed";
+      hide.setAttribute("aria-label", "Hide this story");
+      hide.textContent = "\u2715 Hide";
+      hide.addEventListener("click", (e) => {
+        e.stopPropagation();
+        hideCurrent();
+      });
+      actions.appendChild(hide);
+    }
     story.appendChild(actions);
 
     const chip = document.createElement("div");
@@ -1225,7 +1381,10 @@
   // sheet is not rebuilt (no flicker, no copied image work).
   function renderDeck() {
     stopPrefetch();
-    if (!state.data) {
+    pruneHidden(state);
+    // Hidden comes from this phone's recycle bin, so it can be read even
+    // before a fresh feed arrives. Every other tab waits for the feed.
+    if (!state.data && state.activeTab !== "hidden") {
       showFeedLoading(state);
       updateProgress();
       return;
@@ -1245,9 +1404,13 @@
       const box = document.createElement("div");
       box.className = "deck-state";
       const p = document.createElement("p");
-      p.textContent = state.query
-        ? "No stories match \"" + state.query + "\". Clear the search or try another tab."
-        : "No stories in this section right now. Check back later or press Refresh.";
+      if (state.query) {
+        p.textContent = "No stories match \"" + state.query + "\". Clear the search or try another tab.";
+      } else if (state.activeTab === "hidden") {
+        p.textContent = "Nothing hidden right now. Stories you hide stay here for 72 hours.";
+      } else {
+        p.textContent = "No stories in this section right now. Check back later or press Refresh.";
+      }
       box.appendChild(p);
       feedEl.appendChild(box);
       return;
@@ -1397,6 +1560,12 @@
     const dataItems = state.data ? state.data.items : null;
     const wasSaved = state.saved.find((s) => s.id === item.id) || null;
     const wasRead = state.read.has(item.id);
+    // Keep a snapshot for the Hidden recycle bin. The deleted tombstone below
+    // still does the suppressing, so a refresh cannot bring the story back.
+    const snapshot = snapshotOf(item);
+    snapshot.hiddenAt = Date.now();
+    state.hidden = state.hidden.filter((s) => s.id !== item.id);
+    state.hidden.unshift(snapshot);
     state.expanded = false;
     state.animating = false;
     state.read.delete(item.id);
@@ -1405,6 +1574,8 @@
     saveSavedLocal();
     if (state.data) state.data.items = state.data.items.filter((it) => it.id !== item.id);
     invalidateItems();
+    pruneHidden(state, snapshot.hiddenAt);
+    saveHiddenLocal(state);
     saveStore();
     const items = currentItems();
     if (state.index >= items.length) state.index = Math.max(0, items.length - 1);
@@ -1429,13 +1600,19 @@
     fs.lastHidden = null;
     if (!h || !FEEDS[h.feedId]) return;
     const target = FEEDS[h.feedId];
-    if (!target.data) return;
     target.deleted.delete(h.item.id);
+    // Undo also takes the snapshot out of Hidden, so the story only appears
+    // in the main tabs again.
+    const hiddenIdx = target.hidden.findIndex((s) => s.id === h.item.id);
+    if (hiddenIdx >= 0) {
+      target.hidden.splice(hiddenIdx, 1);
+      saveHiddenLocal(target);
+    }
     if (h.wasRead) target.read.add(h.item.id);
     if (h.wasSaved && !target.saved.some((s) => s.id === h.item.id)) target.saved.unshift(h.wasSaved);
     // Put the story back at the exact feed slot it came from, so ties in
     // time and source order do not move it to the end of the feed.
-    const list = target.data.items;
+    const list = target.data ? target.data.items : null;
     if (list && !list.some((it) => it.id === h.item.id)) {
       const at = h.dataIdx >= 0 ? Math.min(h.dataIdx, list.length) : list.length;
       list.splice(at, 0, h.item);
@@ -1447,6 +1624,7 @@
     const items = currentItems();
     const i = items.findIndex((it) => it.id === h.item.id);
     if (i >= 0) state.index = i;
+    else if (state.index >= items.length) state.index = Math.max(0, items.length - 1);
     enterClass = "enter-prev";
     renderTabs();
     renderDeck();
@@ -1995,8 +2173,9 @@
     feedEl, infoSheet, infoCard,
     relTime, hasFullText, changeFontScale, safeLink, thumbUrl, attachImageFallback, buildPhoto,
     buildMediaState, updateStoryMedia,
-    buildShareBtn, buildSaveBtn, toast, report, saveStore, saveSavedLocal, saveMutedLocal,
+    buildShareBtn, buildSaveBtn, toast, report, saveStore, saveSavedLocal, saveHiddenLocal, saveMutedLocal,
     saveArticleToPhone, invalidateItems, currentItems, currentItem, comingItems, syncSearchUi,
+    pruneHidden, pruneAllHidden, restoreHidden,
     renderTabs, renderDeck, installLate
   };
 
@@ -2097,7 +2276,11 @@
 
   // Auto-refresh only while the page is visible. This saves battery and data.
   setInterval(() => { if (document.visibilityState !== "hidden") load(false); }, 10 * 60 * 1000);
+  // Hidden snapshots expire after 72 hours. Clean them while the page stays
+  // open and when it returns from the background; deleted tombstones stay.
+  setInterval(pruneAllHidden, HIDDEN_PRUNE_MS);
   document.addEventListener("visibilitychange", () => {
+    pruneAllHidden();
     if (document.visibilityState !== "visible") return;
     warmAiWhenIdle();
     if (!state.data) return;

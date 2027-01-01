@@ -31,7 +31,7 @@ search, cached feed and phone article cache. Your text size is shared.
 - Phone article cache: the full text of opened stories is saved on the phone, so they open at once and work offline.
 - Prefetch: the full text of the next 1-2 stories loads in the background (skipped on Save-Data or 2G).
 - Home-screen app: `manifest.webmanifest`, icons, and `sw.js` (offline page and files; `/api/` is never cached).
-- Hide button: removes a story from the feed.
+- Hide button: removes a story from the feed and keeps it in the Hidden tab for 72 hours. Hidden stories stay out of the main feed, can be restored, and are cleared automatically after 72 hours.
 - Coming soon tab: release dates found in story titles, soonest first.
 - Deal cards show the shop name, discount and price.
 - Stories with "trailer" or "teaser" in the title get a Watch trailer button (YouTube search).

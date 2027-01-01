@@ -353,6 +353,7 @@
               savedCopy.full = it.full;
               B.saveSavedLocal(fs);
             }
+            syncHiddenCopy(it, fs);
             if (B.activeFeedId === feedId && fs.expanded) {
               const cur = B.currentItem();
               if (cur && cur.id === it.id) refreshExpanded(cur);
@@ -453,6 +454,21 @@
     }
   }
 
+  // Keep a Hidden recycle-bin snapshot in step with article text found for
+  // the same story, so it still reads fully after a reload. A hidden card can
+  // be the snapshot itself, so save that too.
+  function syncHiddenCopy(item, fs) {
+    fs = fs || B.state;
+    const hiddenCopy = fs.hidden.find((s) => s.id === item.id);
+    if (!hiddenCopy) return;
+    if (hiddenCopy !== item) {
+      hiddenCopy.content = item.content;
+      hiddenCopy.image = item.image;
+      hiddenCopy.full = item.full;
+    }
+    B.saveHiddenLocal(fs);
+  }
+
   function fetchArticleData(id) {
     const existing = articleRequests.get(id);
     if (existing) return existing;
@@ -492,6 +508,7 @@
           savedCopy.full = item.full;
           B.saveSavedLocal(fs);
         }
+        syncHiddenCopy(item, fs);
       })
       .catch((err) => {
         // Could not get the text now (for example, offline). Show the calm
