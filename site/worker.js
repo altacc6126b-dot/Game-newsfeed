@@ -1333,12 +1333,13 @@ async function serveMinifiedScript(request, env) {
   return new Response(request.method === "HEAD" ? null : hit.body, { status: 200, headers });
 }
 
-// Warm the edge cache with the first 12 pictures of the feed, 600 px WebP only
-// (the size the page asks for). A small pool keeps the load light.
+// Warm the edge cache with the first 6 pictures of the feed, 600 px WebP only
+// (the size the page asks for). 6 keeps the warm jobs inside the Worker
+// subrequest budget so live partial feeds are not dropped.
 async function warmTopImages(items) {
   if (typeof caches === "undefined" || !caches.default) return;
   const WARM_W = 600;
-  const WARM_MAX = 12;
+  const WARM_MAX = 6;
   const seen = new Set();
   const jobs = [];
   for (const it of items || []) {

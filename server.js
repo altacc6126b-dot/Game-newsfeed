@@ -209,12 +209,12 @@ async function fetchFullImage(u, target, big, bigTarget) {
   return got;
 }
 
-// Warm the first 12 pictures of the feed in the background (600 px WebP only),
+// Warm the first 6 pictures of the feed in the background (600 px WebP only),
 // so the first story and the next swipes hit memory at once. Same warm count
-// and small pool size as the Worker.
+// and small pool size as the Worker; 6 stays inside the Worker subrequest budget.
 async function warmTopImages(items) {
   const WARM_W = 600;
-  const WARM_MAX = 12;
+  const WARM_MAX = 6;
   const seen = new Set();
   const jobs = [];
   for (const it of items || []) {
