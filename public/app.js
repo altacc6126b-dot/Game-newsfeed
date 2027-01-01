@@ -846,10 +846,31 @@
     if (!infoSheet.hidden) runLate("renderInfo", []);
   }
 
+  // The loading deck used when the active feed has no stories yet.
+  function showFeedLoading(fs) {
+    feedEl.textContent = "";
+    const box = document.createElement("div");
+    box.className = "deck-state";
+    const sp = document.createElement("div");
+    sp.className = "spinner";
+    sp.setAttribute("aria-hidden", "true");
+    const p = document.createElement("p");
+    p.textContent = fs.def.loading;
+    box.appendChild(sp);
+    box.appendChild(p);
+    feedEl.appendChild(box);
+  }
+
   // Load a feed once. Cached data shows at once; a feed older than 10 minutes
   // refreshes quietly in the background.
   function ensureFeed(feedId) {
     const fs = FEEDS[feedId];
+    if (fs.loading) {
+      // A quiet prefetch is already fetching this feed. If the user just
+      // switched here, show the normal loading deck; the request is shared.
+      if (activeFeedId === feedId && !fs.data) showFeedLoading(fs);
+      return;
+    }
     if (!fs.data) {
       // Show the feed saved on this phone at once, then get fresh stories quietly.
       if (restoreFeedCache(fs)) {
@@ -864,11 +885,33 @@
         loadFor(feedId, false, 0, true);
         return;
       }
-      loadFor(feedId, false);
+      // A background call is for the feed that is not on screen; stay quiet.
+      loadFor(feedId, false, 0, activeFeedId !== feedId);
       return;
     }
     const age = Date.now() - Date.parse(fs.data.generatedAt || 0);
     if (!Number.isFinite(age) || age > 10 * 60 * 1000) loadFor(feedId, false, 0, true);
+  }
+
+  let aiWarmScheduled = false;
+  // Warm the AI feed once, after the first gaming card has painted and the
+  // browser is idle, so the first switch to AI does not wait for the network.
+  // Skipped on Save-Data/2G, offline or a hidden page; the switch still loads.
+  function warmAiWhenIdle() {
+    if (aiWarmScheduled || activeFeedId !== "game" || !FEEDS.game.data || FEEDS.ai.data) return;
+    aiWarmScheduled = true;
+    afterFirstPaint(() => {
+      if (activeFeedId !== "game" || !FEEDS.game.data || FEEDS.ai.data) return;
+      const run = () => {
+        if (activeFeedId !== "game" || FEEDS.ai.data || FEEDS.ai.loading || feedSwitching) return;
+        if (document.visibilityState === "hidden" || navigator.onLine === false) return;
+        const conn = navigator.connection;
+        if (conn && (conn.saveData || /(^|-)2g$/.test(conn.effectiveType || ""))) return;
+        ensureFeed("ai");
+      };
+      if (typeof requestIdleCallback === "function") requestIdleCallback(run, { timeout: 2000 });
+      else setTimeout(run, 900);
+    });
   }
 
   // Switch feeds with a short sideways slide. fromGesture is true when a
@@ -1205,6 +1248,7 @@
     }
     feedEl.appendChild(story);
     scheduleLate();
+    warmAiWhenIdle();
     if (deferPreload) {
       deferPreload = false;
       // The first story is on screen; warm the next pictures after the paint
@@ -1681,19 +1725,7 @@
     const wasExpanded = fs.expanded;
     const startedAt = Date.now();
     try {
-      if (!hadData && isActive()) {
-        feedEl.textContent = "";
-        const box = document.createElement("div");
-        box.className = "deck-state";
-        const sp = document.createElement("div");
-        sp.className = "spinner";
-        sp.setAttribute("aria-hidden", "true");
-        const p = document.createElement("p");
-        p.textContent = fs.def.loading;
-        box.appendChild(sp);
-        box.appendChild(p);
-        feedEl.appendChild(box);
-      }
+      if (!hadData && isActive()) showFeedLoading(fs);
       const ctl = new AbortController();
       const timer = setTimeout(() => ctl.abort(), 25000);
       let res;
@@ -1791,9 +1823,13 @@
       // One quiet retry is only worth it for a fast failure (a cold server or a
       // short network drop). After a slow timeout, show the message at once.
       const fastFail = Date.now() - startedAt < 8000;
-      if (!hadData && !force && !attempt && fastFail) {
+      // A prefetch that fails while its feed is still in the background stays
+      // quiet. One that became the active feed follows the normal retry path.
+      const quiet = silent && !isActive();
+      if (!hadData && !force && !attempt && fastFail && !quiet) {
         setTimeout(() => { if (!fs.data) loadFor(feedId, false, 1); }, 800);
       } else if (!hadData) {
+        if (quiet) return;
         report("feed_fail");
         if (!isActive()) return;
         feedEl.textContent = "";

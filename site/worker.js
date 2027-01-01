@@ -1172,11 +1172,13 @@ async function refresh(feedId, ctx, warm = true) {
   rebuildAllowedImages();
   // Keep the edge copy fresh too, so a new Worker instance answers at once.
   // Write it in the background so the refresh reply is not held up. A partial
-  // feed gets a short edge lifetime, so other instances retry soon too.
+  // feed gets a short edge lifetime, so other instances retry soon too. A
+  // complete feed stays for the same hour getNews() and the page preload
+  // accept as stale, so an isolate restart inside that hour stays warm.
   if (typeof caches !== "undefined" && caches.default) {
     const put = caches.default.put(
       feedCacheKey(feedId),
-      new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=" + (anyFailed ? 120 : 600) } })
+      new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=" + (anyFailed ? 120 : 3600) } })
     ).catch(() => {});
     if (ctx && ctx.waitUntil) { try { ctx.waitUntil(put); } catch { /* ignore */ } }
   }

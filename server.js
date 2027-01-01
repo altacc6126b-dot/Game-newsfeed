@@ -1673,13 +1673,15 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`Daily feeds running at http://localhost:${PORT}`);
-  // Load the gaming feed and warm the first pictures at once, so the first
-  // visitor after a server start does not wait for all 18 feeds. Also build
-  // the quality 11 copies of the page and scripts before visitors arrive.
+  // Load both feeds and warm their first pictures at once, so the first
+  // visitor and the Gaming -> AI switch do not wait for the 18 + 22 feeds.
+  // Also build the quality 11 copies of the page and scripts before visitors
+  // arrive. Do not await the refreshes: the server must answer at once.
   loadStatic(path.join(PUBLIC_DIR, "app.js")).catch(() => {});
   loadStatic(path.join(PUBLIC_DIR, "app-late.js")).catch(() => {});
   loadStatic(path.join(PUBLIC_DIR, "index.html"))
     .then(loadIndexWithInlineCss)
     .catch(() => {});
   refresh("game").catch(() => {});
+  refresh("ai").catch(() => {});
 });
