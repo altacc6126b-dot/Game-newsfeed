@@ -1290,15 +1290,16 @@ async function loadStatic(filePath) {
   const hit = staticCache.get(filePath);
   if (hit && hit.mtimeMs === mtimeMs && hit.size === st.size) return hit;
   let buf = await fs.promises.readFile(filePath);
-  const isAppJs = path.basename(filePath) === "app.js";
-  if (isAppJs) buf = Buffer.from(minifyJs(buf.toString("utf8")), "utf8");
+  const base = path.basename(filePath);
+  const isScript = base === "app.js" || base === "app-late.js";
+  if (isScript) buf = Buffer.from(minifyJs(buf.toString("utf8")), "utf8");
   const entry = {
     mtimeMs, size: st.size, buf, br: null, gzip: null, brBusy: false, warmToken: 0,
-    quality: isAppJs ? 11 : 5,
+    quality: isScript ? 11 : 5,
     etag: '"' + buf.length.toString(16) + "-" + mtimeMs.toString(16) + '"'
   };
   staticCache.set(filePath, entry);
-  if (isAppJs) warmBrotli(entry, buf);
+  if (isScript) warmBrotli(entry, buf);
   return entry;
 }
 
@@ -1311,11 +1312,22 @@ function cacheControlForPath(pathname) {
   return "public, max-age=0, must-revalidate";
 }
 
+// Strip CSS comments, indentation and blank lines before inlining. Same
+// helper text as site/worker.js.
+function minifyCss(css) {
+  return css
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join("\n") + "\n";
+}
+
 // The page CSS goes inside index.html as a <style> block, so neither the
 // first paint nor the deferred app.js waits for a second stylesheet request.
 // Same helper text as site/worker.js.
 function inlineCssIntoIndexHtml(html, css) {
-  const styleTag = "<style>\n" + css + "\n</style>";
+  const styleTag = "<style>\n" + minifyCss(css) + "\n</style>";
   return html.replace(/[ \t]*<link\b[^>]*href="\/style\.css"[^>]*>[ \t]*\r?\n?/gi, (tag) => {
     if (!/\brel=["']stylesheet["']/i.test(tag)) return "";
     return styleTag + "\n";
@@ -1334,11 +1346,12 @@ async function loadIndexWithInlineCss(indexEntry) {
     const buf = Buffer.from(html, "utf8");
     const entry = {
       mtimeMs: Math.max(indexEntry.mtimeMs, cssEntry.mtimeMs),
-      size: buf.length, buf, br: null, gzip: null, quality: 5,
+      size: buf.length, buf, br: null, gzip: null, brBusy: false, warmToken: 0, quality: 11,
       etag: '"' + buf.length.toString(16) + "-" + key.replace(/:/g, "-") + '"'
     };
     inlineIndexCache.key = key;
     inlineIndexCache.entry = entry;
+    warmBrotli(entry, buf);
     return entry;
   } catch { return indexEntry; }
 }
@@ -1613,9 +1626,18 @@ const server = http.createServer(async (req, res) => {
       "Last-Modified": new Date(entry.mtimeMs).toUTCString(),
       "X-Content-Type-Options": "nosniff"
     };
-    if (relPath === "index.html" && feedsState.game.cache.data && feedsState.game.cache.data.items) {
-      const link = firstStoryImageLink(feedsState.game.cache.data.items);
-      if (link) staticHeaders["Link"] = link;
+    if (relPath === "index.html") {
+      // Start the first picture, the boot script and the feed from the
+      // response headers, before the browser has to parse the HTML. Keep the
+      // picture first so it starts as early as before.
+      const links = [];
+      if (feedsState.game.cache.data && feedsState.game.cache.data.items) {
+        const link = firstStoryImageLink(feedsState.game.cache.data.items);
+        if (link) links.push(link);
+      }
+      links.push("</app.js>; rel=preload; as=script; fetchpriority=high");
+      links.push("</api/news>; rel=preload; as=fetch; crossorigin=anonymous; fetchpriority=high");
+      staticHeaders["Link"] = links.join(", ");
     }
     const inm = req.headers["if-none-match"];
     const ims = Date.parse(req.headers["if-modified-since"] || "");
@@ -1642,7 +1664,11 @@ server.listen(PORT, "0.0.0.0", () => {
   console.log(`Daily feeds running at http://localhost:${PORT}`);
   // Load the gaming feed and warm the first pictures at once, so the first
   // visitor after a server start does not wait for all 18 feeds. Also build
-  // the quality 11 copy of the boot script before visitors arrive.
+  // the quality 11 copies of the page and scripts before visitors arrive.
   loadStatic(path.join(PUBLIC_DIR, "app.js")).catch(() => {});
+  loadStatic(path.join(PUBLIC_DIR, "app-late.js")).catch(() => {});
+  loadStatic(path.join(PUBLIC_DIR, "index.html"))
+    .then(loadIndexWithInlineCss)
+    .catch(() => {});
   refresh("game").catch(() => {});
 });

@@ -1263,11 +1263,22 @@ function firstStoryImageLink(items) {
   return "</api/img?u=" + encodeURIComponent(first.image) + "&w=600" + hq + id + ">; rel=preload; as=image; fetchpriority=high";
 }
 
+// Strip CSS comments, indentation and blank lines before inlining. Same
+// helper text as server.js.
+function minifyCss(css) {
+  return css
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join("\n") + "\n";
+}
+
 // The page CSS goes inside index.html as a <style> block, so neither the
 // first paint nor the deferred app.js waits for a second stylesheet request.
 // Same helper text as server.js.
 function inlineCssIntoIndexHtml(html, css) {
-  const styleTag = "<style>\n" + css + "\n</style>";
+  const styleTag = "<style>\n" + minifyCss(css) + "\n</style>";
   return html.replace(/[ \t]*<link\b[^>]*href="\/style\.css"[^>]*>[ \t]*\r?\n?/gi, (tag) => {
     if (!/\brel=["']stylesheet["']/i.test(tag)) return "";
     return styleTag + "\n";
@@ -1292,32 +1303,34 @@ function shortHash(s) {
   return (h >>> 0).toString(16);
 }
 
-// Serve the boot script minified, cached per asset version. Cloudflare's edge
+// Serve the scripts minified, cached per asset version. Cloudflare's edge
 // does the Brotli compression, so no encoding header is set here.
-const appJsCache = { key: "", body: "", etag: "" };
-async function serveMinifiedAppJs(request, env) {
+const scriptCache = new Map();
+async function serveMinifiedScript(request, env) {
   if (request.method !== "GET" && request.method !== "HEAD") return null;
   const res = await env.ASSETS.fetch(new Request(request.url, { method: "GET" }));
   if (!res || res.status !== 200) return null;
   let src;
   try { src = await res.text(); } catch { return null; }
-  const key = res.headers.get("etag") || shortHash(src) + "-" + src.length;
-  if (appJsCache.key !== key) {
+  const pathname = new URL(request.url).pathname;
+  const key = pathname + "|" + (res.headers.get("etag") || shortHash(src) + "-" + src.length);
+  let hit = scriptCache.get(key);
+  if (!hit) {
     const body = minifyJs(src);
-    appJsCache.key = key;
-    appJsCache.body = body;
-    appJsCache.etag = '"' + shortHash(body) + '"';
+    hit = { body, etag: '"' + shortHash(body) + '"' };
+    scriptCache.set(key, hit);
+    if (scriptCache.size > 8) scriptCache.clear();
   }
   const headers = new Headers();
   headers.set("Content-Type", res.headers.get("content-type") || "text/javascript; charset=utf-8");
   headers.set("Cache-Control", res.headers.get("cache-control") || "public, max-age=60, stale-while-revalidate=604800");
-  headers.set("ETag", appJsCache.etag);
+  headers.set("ETag", hit.etag);
   headers.set("X-Content-Type-Options", "nosniff");
   const inm = request.headers.get("if-none-match") || "";
-  if (inm.split(",").some((tag) => { const t = tag.trim(); return t === appJsCache.etag || t === "W/" + appJsCache.etag; })) {
+  if (inm.split(",").some((tag) => { const t = tag.trim(); return t === hit.etag || t === "W/" + hit.etag; })) {
     return new Response(null, { status: 304, headers });
   }
-  return new Response(request.method === "HEAD" ? null : appJsCache.body, { status: 200, headers });
+  return new Response(request.method === "HEAD" ? null : hit.body, { status: 200, headers });
 }
 
 // Warm the edge cache with the first pictures of the feed, 600 px WebP only
@@ -1819,8 +1832,15 @@ async function serveIndexWithInlineCss(request, env) {
   if (cc) headers.set("Cache-Control", cc);
   headers.set("ETag", etag);
   headers.set("X-Content-Type-Options", "nosniff");
+  // Start the first picture, the boot script and the feed from the response
+  // headers, before the browser has to parse the HTML. Same links and order
+  // as server.js.
+  const links = [];
   const link = await pageImagePreloadLink(request, pageRes);
-  if (link) headers.set("Link", link);
+  if (link) links.push(link);
+  links.push("</app.js>; rel=preload; as=script; fetchpriority=high");
+  links.push("</api/news>; rel=preload; as=fetch; crossorigin=anonymous; fetchpriority=high");
+  headers.set("Link", links.join(", "));
   const inm = request.headers.get("if-none-match") || "";
   if (inm.split(",").some((tag) => { const t = tag.trim(); return t === etag || t === "W/" + etag; })) {
     return new Response(null, { status: 304, headers });
@@ -1841,8 +1861,8 @@ export default {
       const page = await serveIndexWithInlineCss(request, env);
       if (page) return page;
     }
-    if (url.pathname === "/app.js") {
-      const script = await serveMinifiedAppJs(request, env);
+    if (url.pathname === "/app.js" || url.pathname === "/app-late.js") {
+      const script = await serveMinifiedScript(request, env);
       if (script) return script;
     }
     return env.ASSETS.fetch(request);
